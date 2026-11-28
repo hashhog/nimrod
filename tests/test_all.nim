@@ -187,6 +187,7 @@ const IncludedTests = [
   "test_mempool_taproot_prevouts",
   "test_mempool_trim_order",
   "test_mempool_unbroadcast",
+  "test_cffix_getdata_announced_only",
   "test_messages",
   "test_metrics_server",
   "test_min_relay_fee_reject_details",
