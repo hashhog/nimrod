@@ -271,6 +271,7 @@ const IncludedTests = [
   "test_stale_peer",
   "test_standard",
   "test_storage",
+  "test_storage_flat_file_blocks",
   "test_strict_tx_decode",
   "test_submitblock_failed_connect_invalid_tip",
   "test_submitblock_prevblk_token",

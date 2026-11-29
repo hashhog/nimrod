@@ -155,8 +155,8 @@ suite "Pruner manual delete loop":
 
     # Confirm bodies are present pre-prune.
     for h in 0'i32 .. 100'i32:
-      let raw = cs.db.db.get(cfBlocks, blockKey(array[32, byte](hashes[h])))
-      check raw.isSome
+      check cs.db.hasBlockBody(hashes[h])
+      check cs.db.getBlock(hashes[h]).isSome
 
     let p = newPruner(cs, bfm, params, 1)  # manual mode is fine for this
     let newPruneHeight = p.pruneToHeight(50)
@@ -167,14 +167,12 @@ suite "Pruner manual delete loop":
 
     # The bodies for heights 1..newPruneHeight must be gone.
     for h in 1'i32 .. newPruneHeight:
-      let raw = cs.db.db.get(cfBlocks, blockKey(array[32, byte](hashes[h])))
-      check raw.isNone
+      check not cs.db.hasBlockBody(hashes[h])
+      check cs.db.getBlock(hashes[h]).isNone
 
     # Bodies for heights >= newPruneHeight+1 must still be present.
-    let raw = cs.db.db.get(
-      cfBlocks, blockKey(array[32, byte](hashes[newPruneHeight + 1]))
-    )
-    check raw.isSome
+    check cs.db.hasBlockBody(hashes[newPruneHeight + 1])
+    check cs.db.getBlock(hashes[newPruneHeight + 1]).isSome
 
     # The block-index entry is preserved; status downgraded to header-only.
     let idxOpt = cs.db.getBlockIndex(hashes[1])
@@ -196,10 +194,8 @@ suite "Pruner manual delete loop":
     check pruneHeight <= 350'i32 - 288'i32
 
     # Tip itself remains intact.
-    let tipBody = cs.db.db.get(
-      cfBlocks, blockKey(array[32, byte](hashes[350]))
-    )
-    check tipBody.isSome
+    check cs.db.hasBlockBody(hashes[350])
+    check cs.db.getBlock(hashes[350]).isSome
 
   test "pruneToHeight raises when subsystem disabled":
     let params = regtestParams()
