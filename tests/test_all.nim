@@ -60,6 +60,7 @@ const IncludedTests = [
   "test_6b_checksigadd_nonminimal_n",
   "test_address",
   "test_addrman_axis2",
+  "test_cffix_addrman_key_csprng",
   "test_addrv2",
   "test_adopt_applied_block",
   "test_adopt_forged_block",
