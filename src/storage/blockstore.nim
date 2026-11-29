@@ -610,6 +610,50 @@ proc getBlockIndex*(bfm: BlockFileManager, hash: BlockHash): Option[BlockIndexEn
     return some(deserializeBlockIndexEntry(data.get()))
   none(BlockIndexEntry)
 
+proc hasValidBlockAtPos*(bfm: BlockFileManager, pos: BlockFilePos,
+                         expectedHash: BlockHash): bool {.gcsafe, raises: [].} =
+  ## Verify `blk<fileNum>.dat` holds a complete framed block at `pos.dataPos`
+  ## whose 80-byte header hashes to `expectedHash`. Prevents foreign or
+  ## truncated `FlatFilePos` coordinates from reporting `hasBlockBody == true`.
+  if bfm == nil or pos.fileNum < 0 or pos.dataPos < int32(StorageHeaderBytes):
+    return false
+  let headerPos = int64(pos.dataPos) - int64(StorageHeaderBytes)
+  {.cast(gcsafe).}:
+    try:
+      let path = bfm.blockFilePath(pos.fileNum)
+      if not fileExists(path):
+        return false
+      var f: File
+      if not open(f, path, fmRead):
+        return false
+      defer: close(f)
+      let fsize = getFileSize(f)
+      if fsize < int64(pos.dataPos) + 80:
+        return false
+      var buf: array[StorageHeaderBytes + 80, byte]
+      setFilePos(f, headerPos)
+      if readBuffer(f, addr buf[0], buf.len) != buf.len:
+        return false
+      var magic: array[4, byte]
+      for i in 0 ..< 4:
+        magic[i] = buf[i]
+      if magic != bfm.params.networkMagic:
+        return false
+      let size = uint32(buf[4]) or
+                 (uint32(buf[5]) shl 8) or
+                 (uint32(buf[6]) shl 16) or
+                 (uint32(buf[7]) shl 24)
+      if size < 80 or size > uint32(MaxBlockSerializedSize):
+        return false
+      if int64(pos.dataPos) + int64(size) > fsize:
+        return false
+      let hdrHash = BlockHash(doubleSha256(buf[StorageHeaderBytes ..< StorageHeaderBytes + 80]))
+      result = (hdrHash == expectedHash)
+    except CatchableError:
+      result = false
+    except Exception:
+      result = false
+
 proc hasBlockOnDisk*(bfm: BlockFileManager, hash: BlockHash): bool {.gcsafe, raises: [].} =
   ## Check if block data exists on disk
   if bfm == nil:
@@ -623,7 +667,7 @@ proc hasBlockOnDisk*(bfm: BlockFileManager, hash: BlockHash): bool {.gcsafe, rai
       return false
     if e.fileNum < 0 or e.dataPos < StorageHeaderBytes:
       return false
-    fileExists(bfm.blockFilePath(e.fileNum))
+    bfm.hasValidBlockAtPos(BlockFilePos(fileNum: e.fileNum, dataPos: e.dataPos), hash)
   except CatchableError:
     false
   except Exception:

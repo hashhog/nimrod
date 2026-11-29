@@ -767,7 +767,8 @@ proc hasBlockBody*(cdb: ChainDb, hash: BlockHash): bool {.gcsafe, raises: [].} =
           let dp = idxOpt.get().dataPos
           if dp.fileNum >= 0 and dp.pos >= bstore.StorageHeaderBytes and
              idxOpt.get().status in {bsDataStored, bsValidated} and
-             fileExists(bstore.blockFilePath(cdb.blockMgr, dp.fileNum)):
+             bstore.hasValidBlockAtPos(
+               cdb.blockMgr, bstore.BlockFilePos(fileNum: dp.fileNum, dataPos: dp.pos), hash):
             return true
       if cdb.db == nil:
         return false

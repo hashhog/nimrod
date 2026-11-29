@@ -357,6 +357,26 @@ suite "flat-file block storage, byte-bounded IBD checkpoints, and clean IBD shut
       let legacyHex = rpc.handleMethod("getblock", %*[displayHashHex(legacyHash), 0]).getStr()
       check legacyHex == toHexLower(serialize(legacyBlk))
 
+      # Foreign/stale dataPos (e.g. copied from another datadir on snapshot
+      # activation) must report hasBlockBody == false and getBlock == none.
+      when compiles(BlockIndex().dataPos):
+        let unstoredBlk = makeBlock(hashes[6], 7, witnessPayloadBytes = 256, nonce = 54321'u32, salt = 88)
+        let unstoredHash = hashOf(unstoredBlk)
+        cs.db.putBlockIndexHashOnly(BlockIndex(
+          hash: unstoredHash,
+          height: 7,
+          status: bsValidated,
+          prevHash: hashes[6],
+          header: unstoredBlk.header,
+          totalWork: cs.totalWork,
+          undoPos: FlatFilePos(fileNum: -1, pos: -1),
+          failureFlags: BLOCK_NO_FAILURE,
+          sequenceId: 0,
+          nTx: int32(unstoredBlk.txs.len),
+          dataPos: FlatFilePos(fileNum: 0, pos: int32(StorageHeaderBytes))))
+        check not cs.db.hasBlockBody(unstoredHash)
+        check cs.db.getBlock(unstoredHash).isNone
+
   test "--prune unlinks blk*.dat files once all blocks in a file are pruned":
     let dir = freshDir("prune_unlink")
     defer: cleanDir(dir)
