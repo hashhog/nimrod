@@ -195,10 +195,12 @@ proc newAddrManTableWithKey*(nkey: array[32, byte]): AddrManTable =
       result.vvTried[b][p] = EmptySlot
 
 proc newAddrManTable*(): AddrManTable =
-  ## Create an empty table with a random salt.
+  ## Create an empty table with a random 256-bit salt from the OS CSPRNG.
+  ## Core draws nKey from ChaCha20 FastRandomContext::rand256() (addrman.cpp:91);
+  ## nodeRng() is xoroshiro128+ and shares its stream with peer-visible nonces
+  ## and BIP-324 garbage, so nkey must come from sysrand.urandom instead.
   var nkey: array[32, byte]
-  for i in 0..<32:
-    nkey[i] = byte(nodeRng().rand(255))
+  cryptoRandomBytes(nkey)
   newAddrManTableWithKey(nkey)
 
 # ---------------------------------------------------------------------------
