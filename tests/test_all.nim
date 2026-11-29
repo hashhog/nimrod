@@ -132,6 +132,7 @@ const IncludedTests = [
   "test_fix65_payjoin_receiver",
   "test_fix66_payjoin_sender",
   "test_fix67_payjoin_cleanup",
+  "test_cffix_payjoin_onion_host",
   "test_fix68_bip125_rpc",
   "test_fix70_wallet_nsequence",
   "test_fix80_getblockheader_ntx",
