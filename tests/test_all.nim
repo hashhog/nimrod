@@ -123,6 +123,7 @@ const IncludedTests = [
   "test_dispatcher_arity",
   "test_eclipse",
   "test_encrypt",
+  "test_cffix_changepassphrase_verify_old",
   "test_ephemeral",
   "test_erlay",
   "test_eviction",
