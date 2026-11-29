@@ -216,6 +216,11 @@ type
     # -cjdnsreachable; CConnman::m_proxy_for_net.
     proxyManager*: proxy_mod.ProxyManager
     cjdnsReachable*: bool
+    # Returns the mempool's current sequence number (Core CTxMemPool::GetSequence).
+    # broadcastTx and each peer's trickle round (trickleTxInvSequence) copy it
+    # into Peer.lastInvSequence so getdata serves only txs announced before it
+    # (Core FindTxForGetData).  Wired by wireMempoolSequence in nimrod.nim.
+    mempoolSequence*: proc(): uint64 {.gcsafe, raises: [].}
     # The `addnode`-managed persistent-peer list, keyed by the exact node string
     # the operator supplied. Mirrors Bitcoin Core's CConnman::m_added_node_params
     # (src/net.cpp): membership is what addnode "add"/"remove" toggle, and the
@@ -1595,12 +1600,24 @@ proc saveAnchors*(pm: PeerManager) =
     pm.anchorList.isDirty = true
     pm.anchorList.save()
 
+proc isBlockRelayOnly*(pm: PeerManager, peer: Peer): bool =
+  ## True when `peer` is an outbound block-relay-only connection (Core:
+  ## peer.GetTxRelay() == nullptr).
+  if pm == nil or peer == nil:
+    return false
+  let key = peerKey(peer)
+  key in pm.extendedPeers and pm.extendedPeers[key].connType == pctBlockRelayOnly
+
 proc broadcastTx*(pm: PeerManager, tx: Transaction) {.async.} =
   ## Broadcast a transaction to all ready peers.
   ## G20 (BIP-339): wtxid-relay peers receive invWtx (MSG_WTX=5) with the
   ## wtxid; legacy peers receive invTx (MSG_TX=1) with the txid.
   let wtxidHash = array[32, byte](tx.wtxid())
   let txidHash  = array[32, byte](tx.txid())
+  # Read once: the tx being announced is already in the pool, so its entry
+  # sequence is below this.
+  let invSequence =
+    if pm.mempoolSequence != nil: pm.mempoolSequence() else: 0'u64
 
   for peer in pm.getReadyPeers():
     let (itemType, itemHash) =
@@ -1610,9 +1627,40 @@ proc broadcastTx*(pm: PeerManager, tx: Transaction) {.async.} =
         (invTx, txidHash)
     let inv = @[InvVector(invType: itemType, hash: itemHash)]
     let msg = newInv(inv)
+    # Core SendMessages: once a tx inv goes to this peer, every tx already in
+    # the pool may be fetched by it (FindTxForGetData).
+    peer.noteTxInvSent(invSequence)
     # Per-peer and concurrent: one peer that stopped reading must not delay
     # every other peer's relay (the send itself is bounded, Peer.sendBytes).
     asyncSpawn spawnSafe(peer.sendMessage(msg))
+
+const
+  ## Core net_processing.cpp:165-169: mean trickle interval per direction.
+  InboundInventoryBroadcastInterval* = 5.0   ## seconds
+  OutboundInventoryBroadcastInterval* = 2.0  ## seconds
+
+proc trickleTxInvSequence*(pm: PeerManager, now: chronos.Moment) =
+  ## Core SendMessages trickle round (net_processing.cpp:5977-6087): when a
+  ## tx-relay peer's m_next_inv_send_time has passed, the round ends with
+  ## m_last_inv_sequence = mempool.GetSequence() whether or not it sent an
+  ## inv, and the next round is scheduled an exponential delay away (mean 5 s
+  ## inbound, 2 s outbound).  nimrod announces txs at once (broadcastTx), so
+  ## this round moves the sequence for peers that connected after a tx entered
+  ## the pool (or on a quiet pool), letting them fetch it one round later as
+  ## from Core.  Block-relay-only peers have no TxRelay in Core and are skipped.
+  if pm.mempoolSequence == nil:
+    return
+  let seqNow = pm.mempoolSequence()
+  for peer in pm.getReadyPeers():
+    if pm.isBlockRelayOnly(peer):
+      continue
+    if peer.nextInvSendTime < now:
+      peer.noteTxInvSent(seqNow)
+      let mean =
+        if peer.direction == pdInbound: InboundInventoryBroadcastInterval
+        else: OutboundInventoryBroadcastInterval
+      let r = max(nodeRng().rand(1.0), 1e-10)
+      peer.nextInvSendTime = now + chronos.milliseconds(int(-ln(r) * mean * 1000.0))
 
 proc selectBlockAnnouncement*(
   header: BlockHeader,
@@ -1646,8 +1694,17 @@ proc broadcastBlock*(pm: PeerManager, blk: Block) {.async.} =
     asyncSpawn spawnSafe(peer.sendMessage(msg))
 
 proc broadcastInventory*(pm: PeerManager, inventory: seq[InvVector]) {.async.} =
+  var hasTx = false
+  for it in inventory:
+    if it.invType == invTx or it.invType == invWitnessTx or it.invType == invWtx:
+      hasTx = true
+      break
+  let invSequence =
+    if hasTx and pm.mempoolSequence != nil: pm.mempoolSequence() else: 0'u64
   let msg = newInv(inventory)
   for peer in pm.getReadyPeers():
+    if hasTx:
+      peer.noteTxInvSent(invSequence)
     asyncSpawn spawnSafe(peer.sendMessage(msg))
 
 # NOTE(2026-08-27, meta #72): a `buildBlockLocator*(pm, tip)` helper used to
@@ -1942,6 +1999,9 @@ proc mainLoop*(pm: PeerManager) {.async.} =
         except Exception:
           discard
       lastAddrDump = now
+
+    # Trickle rounds: let each due peer fetch what is in the pool now.
+    pm.trickleTxInvSequence(nowMoment)
 
     # Run stale peer checks every second (the functions handle their own intervals)
     if nowMoment - lastStalePeerCheck >= chronos.seconds(1):

@@ -5985,10 +5985,10 @@ proc handleGetPeerInfo(rpc: RpcServer): JsonNode =
         "servicesnames": servicesNames,
         "relaytxes": peer.relay,
         # Core v31.99 emits last_inv_sequence + inv_to_send between relaytxes and
-        # lastsend (rpc/net.cpp:242-245). nimrod tracks neither at the manager
-        # layer, so emit 0 — same pattern as addr_processed/addr_rate_limited
-        # (and Core itself for peers without a CNodeStateStats).
-        "last_inv_sequence": 0,
+        # lastsend (rpc/net.cpp:242-245; net_processing.cpp:1817-1827): 0 when
+        # the peer has no TxRelay (block-relay-only), otherwise m_last_inv_sequence.
+        "last_inv_sequence": (if rpc.peerManager.isBlockRelayOnly(peer): 0'i64
+                              else: int64(peer.lastInvSeq())),
         "inv_to_send": 0,
         "lastsend": peer.lastSeen.toUnix(),
         "lastrecv": peer.lastSeen.toUnix(),
