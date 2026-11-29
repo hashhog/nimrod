@@ -56,6 +56,7 @@ const ExcludedTests: seq[ExcludedTest] = @[]
 ## honest against the directory.
 const IncludedTests = [
   "test_3f_3g_addr_relay_clamp",
+  "test_cffix_addr_relay_received",
   "test_6b_checksigadd_nonminimal_n",
   "test_address",
   "test_addrman_axis2",
