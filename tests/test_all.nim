@@ -125,6 +125,7 @@ const IncludedTests = [
   "test_ephemeral",
   "test_erlay",
   "test_eviction",
+  "test_cffix_evict_halfopen_inbound",
   "test_feefilter",
   "test_fees",
   "test_fix62_bip21",
