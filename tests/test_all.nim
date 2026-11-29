@@ -76,6 +76,7 @@ const IncludedTests = [
   "test_bip324",
   "test_bip324_w98",
   "test_bip32_bip86_vectors",
+  "test_cffix_locked_derive_failfast",
   "test_bip331",
   "test_bip66",
   "test_bip68",
