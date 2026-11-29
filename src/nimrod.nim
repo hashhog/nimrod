@@ -2200,6 +2200,98 @@ proc generateCookieFile*(dataDir: string): string =
 
   hexPass
 
+type
+  BlkRecordLoc* = tuple[fileNum: int, offset: int64, size: int]
+
+const
+  MinBlkRecordSize* = 80         ## Minimum serialized block size (80-byte header; Core validation.cpp:4991)
+  MaxBlkRecordSize* = 4_000_000  ## MAX_BLOCK_SERIALIZED_SIZE
+
+proc xorDeobfuscate*(data: var openArray[byte], fileOffset: int64, key: array[8, byte]) =
+  if key == default(array[8, byte]):
+    return
+  for i in 0 ..< data.len:
+    data[i] = data[i] xor key[int((fileOffset + int64(i)) mod 8)]
+
+proc scanBlkFile*(
+  fileData: openArray[byte],
+  fileNum: int,
+  expectedMagic: array[4, byte],
+  xorKey: array[8, byte],
+  index: var Table[BlockHash, BlkRecordLoc]
+): int =
+  ## Scan one blk*.dat buffer and index complete [4B magic][4B size LE][block]
+  ## records by block hash. Stops without reading past `fileData.len` on zero
+  ## padding, bad magic, size outside 80..4_000_000, or a truncated record
+  ## (`blockOffset + size > fileData.len`).
+  let fileLen = fileData.len
+  var pos = 0
+
+  while pos <= fileLen - 8:
+    # Read and deobfuscate 8-byte record framing
+    var hdr: array[8, byte]
+    copyMem(addr hdr[0], unsafeAddr fileData[pos], 8)
+    xorDeobfuscate(hdr, int64(pos), xorKey)
+
+    # Check zero padding
+    if hdr[0] == 0 and hdr[1] == 0 and hdr[2] == 0 and hdr[3] == 0:
+      break
+
+    # Check magic
+    if hdr[0] != expectedMagic[0] or hdr[1] != expectedMagic[1] or
+       hdr[2] != expectedMagic[2] or hdr[3] != expectedMagic[3]:
+      echo "Bad magic at blk" & align($fileNum, 5, '0') & ".dat offset " & $pos
+      break
+
+    let rawSize =
+      uint32(hdr[4]) or
+      (uint32(hdr[5]) shl 8) or
+      (uint32(hdr[6]) shl 16) or
+      (uint32(hdr[7]) shl 24)
+
+    if rawSize < uint32(MinBlkRecordSize) or rawSize > uint32(MaxBlkRecordSize):
+      echo "Invalid block size " & $rawSize & " at offset " & $pos
+      break
+
+    let size = int(rawSize)
+    let blockOffset = pos + 8
+
+    if size > fileLen - blockOffset:
+      echo "Truncated block record (size " & $size & ", remaining " &
+           $(fileLen - blockOffset) & ") at blk" & align($fileNum, 5, '0') &
+           ".dat offset " & $pos
+      break
+
+    # Read and deobfuscate 80-byte header to get hash
+    var headerBytes = newSeq[byte](80)
+    copyMem(addr headerBytes[0], unsafeAddr fileData[blockOffset], 80)
+    xorDeobfuscate(headerBytes, int64(blockOffset), xorKey)
+    let header = deserializeBlockHeader(headerBytes)
+    let headerSer = serialize(header)
+    let hash = BlockHash(doubleSha256(headerSer))
+
+    index[hash] = (fileNum: fileNum, offset: int64(blockOffset), size: size)
+
+    inc result
+    pos = blockOffset + size
+
+proc readBlkRecord*(
+  fileData: openArray[byte],
+  loc: BlkRecordLoc,
+  xorKey: array[8, byte],
+  outData: var seq[byte]
+): bool =
+  ## Read and deobfuscate an indexed blk*.dat record from `fileData`, returning
+  ## false without reading past `fileData.len` if `loc` is out of bounds.
+  if loc.offset < 0 or loc.size < MinBlkRecordSize or
+     loc.size > MaxBlkRecordSize or
+     loc.offset > int64(fileData.len) - int64(loc.size):
+    return false
+  outData = newSeq[byte](loc.size)
+  copyMem(addr outData[0], unsafeAddr fileData[int(loc.offset)], loc.size)
+  xorDeobfuscate(outData, loc.offset, xorKey)
+  true
+
 proc runBlockImport*(config: NimrodConfig) =
   ## Import blocks from blk*.dat files or framed stdin.
   ## blk*.dat format: [4B magic LE][4B size LE][size bytes raw block] repeated
@@ -2229,6 +2321,7 @@ proc runBlockImport*(config: NimrodConfig) =
       quit(1)
 
   let startHeight = cs.bestHeight
+  defer: cs.close()
   echo "Chain tip at height " & $startHeight
 
   cs.startIBD()
@@ -2354,14 +2447,8 @@ proc runBlockImport*(config: NimrodConfig) =
                  xorKey[0].toHex & xorKey[1].toHex & xorKey[2].toHex & xorKey[3].toHex &
                  xorKey[4].toHex & xorKey[5].toHex & xorKey[6].toHex & xorKey[7].toHex
 
-    proc xorDeobfuscate(data: var openArray[byte], fileOffset: int64, key: array[8, byte]) =
-      if key == default(array[8, byte]):
-        return
-      for i in 0 ..< data.len:
-        data[i] = data[i] xor key[int((fileOffset + int64(i)) mod 8)]
-
     # Build hash -> (fileNum, offset, size) index
-    var index = initTable[BlockHash, tuple[fileNum: int, offset: int64, size: int]]()
+    var index = initTable[BlockHash, BlkRecordLoc]()
     var fileNum = 0
 
     while true:
@@ -2370,51 +2457,12 @@ proc runBlockImport*(config: NimrodConfig) =
         break
 
       let fileData = readFile(filePath)
-      let fileLen = fileData.len
-      var pos = 0
-      var blocksInFile = 0
-
-      while pos + 8 <= fileLen:
-        # Read and deobfuscate header
-        var hdr: array[8, byte]
-        copyMem(addr hdr[0], unsafeAddr fileData[pos], 8)
-        xorDeobfuscate(hdr, int64(pos), xorKey)
-
-        # Check zero padding
-        if hdr[0] == 0 and hdr[1] == 0 and hdr[2] == 0 and hdr[3] == 0:
-          break
-
-        # Check magic
-        if hdr[0] != expectedMagic[0] or hdr[1] != expectedMagic[1] or
-           hdr[2] != expectedMagic[2] or hdr[3] != expectedMagic[3]:
-          echo "Bad magic at blk" & align($fileNum, 5, '0') & ".dat offset " & $pos
-          break
-
-        let size = int(
-          uint32(hdr[4]) or
-          (uint32(hdr[5]) shl 8) or
-          (uint32(hdr[6]) shl 16) or
-          (uint32(hdr[7]) shl 24)
-        )
-
-        if size <= 0 or size > 4_000_000:
-          echo "Invalid block size " & $size & " at offset " & $pos
-          break
-
-        let blockOffset = pos + 8
-
-        # Read and deobfuscate 80-byte header to get hash
-        var headerBytes = newSeq[byte](80)
-        copyMem(addr headerBytes[0], unsafeAddr fileData[blockOffset], 80)
-        xorDeobfuscate(headerBytes, int64(blockOffset), xorKey)
-        let header = deserializeBlockHeader(headerBytes)
-        let headerSer = serialize(header)
-        let hash = BlockHash(doubleSha256(headerSer))
-
-        index[hash] = (fileNum: fileNum, offset: int64(blockOffset), size: size)
-
-        blocksInFile += 1
-        pos = blockOffset + size
+      let blocksInFile =
+        if fileData.len > 0:
+          scanBlkFile(fileData.toOpenArrayByte(0, fileData.high),
+                      fileNum, expectedMagic, xorKey, index)
+        else:
+          0
 
       echo "Scanned blk" & align($fileNum, 5, '0') & ".dat: " &
            $blocksInFile & " blocks (total: " & $index.len & ")"
@@ -2455,9 +2503,17 @@ proc runBlockImport*(config: NimrodConfig) =
         cachedFileData = readFile(filePath)
         cachedFileNum = loc.fileNum
 
-      var blockData = newSeq[byte](loc.size)
-      copyMem(addr blockData[0], unsafeAddr cachedFileData[loc.offset], loc.size)
-      xorDeobfuscate(blockData, loc.offset, xorKey)
+      var blockData: seq[byte]
+      let okRead =
+        if cachedFileData.len > 0:
+          readBlkRecord(cachedFileData.toOpenArrayByte(0, cachedFileData.high),
+                        loc, xorKey, blockData)
+        else:
+          false
+      if not okRead:
+        echo "Truncated blk" & align($loc.fileNum, 5, '0') &
+             ".dat record at height " & $height & ". Stopping."
+        break
 
       let blk = deserializeBlock(blockData)
 
