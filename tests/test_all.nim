@@ -240,6 +240,7 @@ const IncludedTests = [
   "test_rbf",
   "test_rbf_clusters",
   "test_rbf_paysforrbf_reject_text",
+  "test_cffix_rbf_descendants_index",
   "test_regtest",
   "test_reject_token_remap",
   "test_relay",
