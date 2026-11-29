@@ -367,7 +367,7 @@ suite "flat-file block storage, byte-bounded IBD checkpoints, and clean IBD shut
     let bfm = newBlockFileManager(dir, params, cs.db.db)
     defer: bfm.close()
 
-    when declared(maxBlockfileSize):
+    when compiles((cs.db.blockMgr.maxBlockfileSize = 32 * 1024)):
       cs.db.blockMgr.maxBlockfileSize = 32 * 1024
 
     var hashes: seq[BlockHash] = @[]

@@ -152,6 +152,7 @@ proc rocksdb_writebatch_delete*(batch: RocksDbWriteBatchPtr,
     key: cstring, keylen: csize_t)
 proc rocksdb_writebatch_delete_cf*(batch: RocksDbWriteBatchPtr,
     cf: RocksDbColumnFamilyHandle, key: cstring, keylen: csize_t)
+proc rocksdb_writebatch_data*(batch: RocksDbWriteBatchPtr, size: ptr csize_t): cstring
 proc rocksdb_write*(db: RocksDbPtr, writeOpts: RocksDbWriteOptionsPtr,
     batch: RocksDbWriteBatchPtr, errptr: ptr cstring)
 
@@ -661,6 +662,14 @@ proc writeSynced*(db: Database, batch: WriteBatch) =
 
 proc clear*(batch: WriteBatch) =
   rocksdb_writebatch_clear(batch.batch)
+
+proc byteSize*(batch: WriteBatch): int {.inline, gcsafe, raises: [].} =
+  ## Exact byte size of RocksDB's internal WriteBatch buffer (`rep_.size()`).
+  if batch == nil or batch.batch == nil:
+    return 0
+  var sz: csize_t = 0
+  discard rocksdb_writebatch_data(batch.batch, addr sz)
+  int(sz)
 
 proc destroy*(batch: WriteBatch) =
   if batch.batch != nil:
