@@ -58,8 +58,11 @@ type
                                          ## written (requestNodeShutdown), so
                                          ## `stop` and SIGTERM share one path.
     shutdownSignalled: bool
-    activeClients: int                   ## Connections in processClient, capped
-                                         ## at RpcMaxConnections by start().
+    inFlightRequests: int                ## Authenticated requests being
+                                         ## executed or answered, capped at
+                                         ## RpcMaxConnections by processClient.
+                                         ## Open connections that have not sent
+                                         ## a whole request do not count.
     p2pQueue*: P2PCmdQueue               ## RPC -> main-loop P2P commands (NI-6).
                                          ## nil outside the node (unit tests):
                                          ## postP2P then runs on this thread.
@@ -180,6 +183,8 @@ const
   RpcInvalidAddressOrKey* = -5     # Invalid address or key
   RpcTypeError* = -3               # Unexpected type was passed as parameter (Core RPC_TYPE_ERROR)
   RpcWalletError* = -4             # Generic wallet RPC error (Core RPC_WALLET_ERROR)
+  RpcWalletKeypoolRanOut* = -12    # locked wallet past its derived keys (Core RPC_WALLET_KEYPOOL_RAN_OUT)
+  RpcWalletUnlockNeeded* = -13     # Encrypted wallet is locked (Core RPC_WALLET_UNLOCK_NEEDED)
   RpcWalletInsufficientFunds* = -6 # send-family cannot fund the request (Core RPC_WALLET_INSUFFICIENT_FUNDS)
   RpcWalletNotFound* = -18         # load/unload of a missing wallet (Core RPC_WALLET_NOT_FOUND)
   RpcWalletAlreadyLoaded* = -35    # loadwallet of an already-loaded name (Core RPC_WALLET_ALREADY_LOADED)
@@ -5981,10 +5986,10 @@ proc handleGetPeerInfo(rpc: RpcServer): JsonNode =
         "servicesnames": servicesNames,
         "relaytxes": peer.relay,
         # Core v31.99 emits last_inv_sequence + inv_to_send between relaytxes and
-        # lastsend (rpc/net.cpp:242-245). nimrod tracks neither at the manager
-        # layer, so emit 0 — same pattern as addr_processed/addr_rate_limited
-        # (and Core itself for peers without a CNodeStateStats).
-        "last_inv_sequence": 0,
+        # lastsend (rpc/net.cpp:242-245; net_processing.cpp:1817-1827): 0 when
+        # the peer has no TxRelay (block-relay-only), otherwise m_last_inv_sequence.
+        "last_inv_sequence": (if rpc.peerManager.isBlockRelayOnly(peer): 0'i64
+                              else: int64(peer.lastInvSeq())),
         "inv_to_send": 0,
         "lastsend": peer.lastSeen.toUnix(),
         "lastrecv": peer.lastSeen.toUnix(),
@@ -10038,6 +10043,8 @@ proc handleGetNewAddress(rpc: RpcServer, params: JsonNode): JsonNode =
     # address (gap-limit safety). DATA-LOSS FIX wa0fq5wtk.
     rpc.persistTargetWallet()
     %addrStr
+  except WalletKeypoolRanOutError as e:
+    raise newRpcError(RpcWalletKeypoolRanOut, e.msg)
   except WalletError as e:
     # Core ParseOutputType miss -> RPC_INVALID_ADDRESS_OR_KEY (-5)
     # "Unknown address type '%s'" (wallet/rpc/addresses.cpp:57).
@@ -10340,6 +10347,8 @@ proc handleGetRawChangeAddress(rpc: RpcServer, params: JsonNode): JsonNode =
     # Persist the internal keypool advance (gap-limit safety). DATA-LOSS FIX.
     rpc.persistTargetWallet()
     %addrStr
+  except WalletKeypoolRanOutError as e:
+    raise newRpcError(RpcWalletKeypoolRanOut, e.msg)
   except WalletError as e:
     raise newRpcError(RpcMiscError, e.msg)
 
@@ -10839,6 +10848,27 @@ proc handleSend(rpc: RpcServer, params: JsonNode): JsonNode =
     raiseWalletSpendError(e.msg)
   for i in 0 ..< tx.inputs.len:
     tx.inputs[i].sequence = 0xfffffffd'u32
+
+  # A locked wallet must not sign. Core's send funds the tx first (so funding
+  # errors still win), then FinishTransaction runs FillPSBT(sign=true): a
+  # locked wallet hands it no private keys, the PSBT stays incomplete, and
+  # send returns {"psbt", "complete": false} without committing anything (no
+  # mempool entry, no wallet spend). Reference: bitcoin-core
+  # src/wallet/rpc/spend.cpp FinishTransaction. Checked here and not inside
+  # signTransaction because the derived account keys stay in memory while
+  # locked, so the signer itself cannot tell.
+  if w.isEncrypted and w.isLocked:
+    for i in 0 ..< tx.witnesses.len:
+      tx.witnesses[i] = @[]
+    var psbtObj = createPsbt(tx)
+    for i, inp in tx.inputs:
+      if inp.prevOut in w.utxos:
+        psbtObj.updateInput(i, w.utxos[inp.prevOut].output, isWitness = true)
+    return %*{
+      "psbt": psbtObj.toBase64(),
+      "complete": false
+    }
+
   let txidHex = rpc.commitWalletSend(w, tx, feeRate)
   result = %*{
     "complete": true,
@@ -11145,9 +11175,14 @@ proc handleWalletPassphrase(rpc: RpcServer, params: JsonNode): JsonNode =
   try:
     if not w.unlockWallet(passphrase, timeout):
       raise newRpcError(RpcMiscError, "incorrect passphrase")
-    newJNull()
   except WalletError as e:
     raise newRpcError(RpcMiscError, e.msg)
+  # The seed is back: seal plaintext descriptor rows from an older build and
+  # watch the rows that needed their private form. Best-effort.
+  let lw = rpc.getTargetLoadedWallet()
+  if lw != nil:
+    discard restoreDescriptorSecrets(lw)
+  newJNull()
 
 proc handleWalletLock(rpc: RpcServer, params: JsonNode): JsonNode =
   ## Lock the wallet
@@ -11333,6 +11368,32 @@ proc handleListDescriptors*(rpc: RpcServer, params: JsonNode): JsonNode =
   if priv and w.privateKeysDisabled:
     raise newRpcError(RpcWalletError,
       "Can't get private descriptor string for watch-only wallets")
+  # private=true needs the keys: EnsureWalletIsUnlocked (backup.cpp:503-505).
+  if priv and w.isEncrypted and w.isLocked:
+    raise newRpcError(RpcWalletUnlockNeeded,
+      "Error: Please enter the wallet passphrase with walletpassphrase first.")
+
+  # The string to emit for a stored descriptor. Stored rows and watch entries
+  # hold the PUBLIC form; a row written by an older build may still hold the
+  # private one, so the public form is derived again here either way. With
+  # private=true the sealed private form is opened (the wallet is unlocked,
+  # checked above). A descriptor without private keys is the same either way.
+  proc emitted(stored: string): string =
+    let pub = publicDescriptorString(stored)
+    if not priv:
+      return pub
+    if w.descriptorSecrets.hasKey(pub):
+      var opened: string
+      try:
+        opened = w.openDescriptorSecret(w.descriptorSecrets[pub])
+      except WalletError as e:
+        raise newRpcError(RpcWalletError, e.msg)
+      # AES-CBC carries no MAC: check it is this descriptor's private form.
+      if publicDescriptorString(opened) != pub:
+        raise newRpcError(RpcWalletError,
+          "descriptor secret does not match its descriptor")
+      return opened
+    stored
 
   # Resolve the wallet name for the wallet_name field, same lookup chain as
   # getwalletinfo.
@@ -11368,17 +11429,21 @@ proc handleListDescriptors*(rpc: RpcServer, params: JsonNode): JsonNode =
           ranged = parseDescriptor(payload).node.isRange()
         except CatchableError:
           ranged = row.rangeEnd > 0
-        entries[row.descriptor] = DescEntry(
-          descriptor: row.descriptor,
+        let shown = emitted(row.descriptor)
+        entries[shown] = DescEntry(
+          descriptor: shown,
           timestamp: row.timestamp,
           rangeEnd: row.rangeEnd,
           isRange: ranged)
+    except RpcError as e:
+      raise e
     except CatchableError:
       usedDb = false
 
   if not usedDb:
     for _, ws in w.watchedScripts:
-      if entries.hasKey(ws.descriptor):
+      let shown = emitted(ws.descriptor)
+      if entries.hasKey(shown):
         continue
       var ranged = false
       try:
@@ -11386,8 +11451,8 @@ proc handleListDescriptors*(rpc: RpcServer, params: JsonNode): JsonNode =
         ranged = parseDescriptor(payload).node.isRange()
       except CatchableError:
         ranged = false
-      entries[ws.descriptor] = DescEntry(
-        descriptor: ws.descriptor,
+      entries[shown] = DescEntry(
+        descriptor: shown,
         timestamp: ws.timestamp,
         rangeEnd: 0,
         isRange: ranged)
@@ -11586,6 +11651,11 @@ proc handleImportDescriptors*(rpc: RpcServer, params: JsonNode): JsonNode =
 
   var w = rpc.getTargetWallet()
   let lw = rpc.getTargetLoadedWallet()  # nil => no sqlite persistence
+  # EnsureWalletIsUnlocked before any element (backup.cpp:383): a locked
+  # wallet imports nothing, and the keys it would hold could not be sealed.
+  if w.isEncrypted and w.isLocked:
+    raise newRpcError(RpcWalletUnlockNeeded,
+      "Error: Please enter the wallet passphrase with walletpassphrase first.")
   if rpc.chainState == nil:
     raise newRpcError(RpcMiscError, "no chain state")
 
@@ -11680,17 +11750,61 @@ proc handleImportDescriptors*(rpc: RpcServer, params: JsonNode): JsonNode =
           "Cannot import descriptor without private keys to a wallet with " &
           "private keys enabled")
 
+      # The row, the watch entries and listdescriptors hold the PUBLIC
+      # form; the private form is kept only sealed (descriptorSecrets /
+      # descriptor_secrets). Core: GetDescriptorString(priv=false) by
+      # default, keys stored encrypted.
+      let publicCanon = publicDescriptorString(canonical)
+      # A public form that cannot expand without its key (xpub/.../*h): keep
+      # its scripts (public data) so a wallet that loads locked still
+      # watches them (manager.restoreWatchedRow).
+      var scriptCache: seq[tuple[script: seq[byte], address: string]] = @[]
+      if publicCanon != canonical and not expandsWithoutKeys(publicCanon):
+        scriptCache = watchedScriptEntries(desc, rangeEnd,
+                                           rpc.params.network == Mainnet)
+      if publicCanon != canonical:
+        # The public form must describe the same scripts, or a reload (which
+        # expands the public form) would watch the wrong outputs. A form
+        # that cannot expand without its keys (xpub/*h) is expanded from the
+        # cached scripts instead (manager.restoreWatchedRow).
+        var pubDesc: Descriptor = nil
+        try:
+          pubDesc = parseDescriptor(publicCanon)
+        except CatchableError:
+          pubDesc = nil
+        if pubDesc != nil:
+          let lastPos = if desc.node.isRange(): max(rangeEnd, 0) else: 0
+          for pos in 0 .. lastPos:
+            var pubScripts: seq[seq[byte]]
+            try:
+              pubScripts = expandNode(pubDesc.node, pos).scripts
+            except CatchableError:
+              break
+            if pubScripts != expandNode(desc.node, pos).scripts:
+              raise newRpcError(RpcWalletError,
+                "Error: the public form of this descriptor does not describe " &
+                "the same scripts")
+      var sealed: seq[byte] = @[]
+      if hasPriv and not w.privateKeysDisabled:
+        try:
+          sealed = w.sealDescriptorSecret(canonical)
+        except WalletError as e:
+          raise newRpcError(RpcWalletError, e.msg)
+
       # Register the watch scripts (and, on an enabled wallet, the WIF keys
       # so the coins are spendable).
-      applyWatchedDescriptor(w, desc, canonical, label, ts, rangeEnd,
+      applyWatchedDescriptor(w, desc, publicCanon, label, ts, rangeEnd,
                              rpc.params.network == Mainnet)
       if hasPriv and not w.privateKeysDisabled:
         importDescriptorWifKeys(w, desc.node)
+      if sealed.len > 0:
+        w.descriptorSecrets[publicCanon] = sealed
 
       # Persist the descriptor row so the watch survives a wallet reload.
       if lw != nil and lw.db != nil:
         try:
-          lw.db.saveWatchedDescriptor(canonical, label, ts, rangeEnd)
+          lw.db.saveImportedDescriptor(publicCanon, label, ts, rangeEnd, sealed,
+                                       scriptCache)
         except CatchableError:
           discard  # in-memory import still stands; reload-safety degraded
 
@@ -12892,9 +13006,17 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
 
   let sign = if params.len >= 2 and params[1].kind == JBool:
                params[1].getBool() else: true
-  let sighashStr = if params.len >= 3 and params[2].kind == JString:
-                     params[2].getStr() else: "ALL"
+  let sighashGiven = params.len >= 3 and params[2].kind == JString
+  let sighashStr = if sighashGiven: params[2].getStr() else: "ALL"
   let hashType = parseWalletSighashType(sighashStr)
+  # The sighash the CALLER asked for, as Core's ParseSighashString sees it:
+  # none when the argument is omitted/null, SIGHASH_DEFAULT (0) for "DEFAULT"
+  # (parseWalletSighashType folds DEFAULT into ALL for signing; the mismatch
+  # check below must not), otherwise the parsed flags.
+  let callerSighash: Option[uint32] =
+    if not sighashGiven: none(uint32)
+    elif sighashStr == "DEFAULT": some(0'u32)
+    else: some(hashType)
   let finalize = if params.len >= 5 and params[4].kind == JBool:
                    params[4].getBool() else: true
 
@@ -12916,24 +13038,81 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
       "PSBT is missing its unsigned transaction")
   let unsignedTx = psbtObj.tx.get()
 
-  # Helper: resolve a prevout TxOut for an input, preferring the PSBT's own
-  # witness_utxo / non_witness_utxo, then wallet UTXOs, then chainstate.
-  proc resolvePrevOut(idx: int): Option[TxOut] =
-    if psbtObj.inputs[idx].witnessUtxo.isSome:
-      return psbtObj.inputs[idx].witnessUtxo
+  # The PSBT's non_witness_utxo must be the transaction the input spends.
+  # Core refuses the PSBT while decoding it (psbt.h
+  # PartiallySignedTransaction::Unserialize), for every input, finalized or
+  # not, and walletprocesspsbt answers RPC_DESERIALIZATION_ERROR with
+  # "TX decode failed <reason>" (wallet/rpc/spend.cpp). Without the check the
+  # signer below took the amount and script from whatever transaction the
+  # PSBT author attached. Core throws std::ios_base::failure, whose what()
+  # on libstdc++ (the Linux release build) ends in ": iostream error", so
+  # that suffix is part of Core's answer.
+  for i in 0 ..< min(psbtObj.inputs.len, unsignedTx.inputs.len):
+    if psbtObj.inputs[i].nonWitnessUtxo.isNone:
+      continue
+    let op = unsignedTx.inputs[i].prevOut
+    let prevTx = psbtObj.inputs[i].nonWitnessUtxo.get()
+    if prevTx.txid() != op.txid:
+      raise newRpcError(RpcDeserializationError,
+        "TX decode failed Non-witness UTXO does not match outpoint hash: iostream error")
+    if int(op.vout) >= prevTx.outputs.len:
+      raise newRpcError(RpcDeserializationError,
+        "TX decode failed Input specifies output index that does not exist: iostream error")
+
+  # The wallet's own record of the output an input spends: an unspent wallet
+  # coin, else an output of a transaction in the wallet's history. This is
+  # what CWallet::FillPSBT backfills as non_witness_utxo from mapWallet.
+  proc walletPrevOut(idx: int): Option[TxOut] =
+    let op = unsignedTx.inputs[idx].prevOut
+    if op in w.utxos:
+      return some(w.utxos[op].output)
+    if op.txid in w.txHistory and w.txHistory[op.txid].rawTx.len > 0:
+      try:
+        let prevTx = deserializeTransaction(w.txHistory[op.txid].rawTx)
+        if int(op.vout) < prevTx.outputs.len:
+          return some(prevTx.outputs[int(op.vout)])
+      except CatchableError:
+        discard
+    none(TxOut)
+
+  # Helper: resolve a prevout TxOut for an input, and whether it can be
+  # trusted. In Core's order (SignPSBTInput after CWallet::FillPSBT): the
+  # PSBT's non_witness_utxo (checked against the prevout above), else the
+  # wallet's own record, else the PSBT's witness_utxo, which the PSBT author
+  # controls and nothing here can check, so it is not trusted. Chainstate
+  # last, for inputs the PSBT carries no data for; it is not wallet data and
+  # Core's walletprocesspsbt has no such source, so it gets no more trust
+  # than witness_utxo (the Updater stashes it there anyway).
+  proc resolvePrevOut(idx: int): tuple[prev: Option[TxOut], trusted: bool] =
     if psbtObj.inputs[idx].nonWitnessUtxo.isSome:
       let prevTx = psbtObj.inputs[idx].nonWitnessUtxo.get()
       let vout = int(unsignedTx.inputs[idx].prevOut.vout)
       if vout < prevTx.outputs.len:
-        return some(prevTx.outputs[vout])
+        return (some(prevTx.outputs[vout]), true)
+    let own = walletPrevOut(idx)
+    if own.isSome:
+      return (own, true)
+    if psbtObj.inputs[idx].witnessUtxo.isSome:
+      return (psbtObj.inputs[idx].witnessUtxo, false)
     let op = unsignedTx.inputs[idx].prevOut
-    if op in w.utxos:
-      return some(w.utxos[op].output)
     if rpc.chainState != nil:
       let u = rpc.chainState.getUtxo(op)
       if u.isSome:
-        return some(u.get().output)
-    none(TxOut)
+        return (some(u.get().output), false)
+    (none(TxOut), false)
+
+  # Inputs Core's FillPSBT would see UTXO data for: the PSBT's own
+  # witness_utxo / non_witness_utxo, or the wallet's coin. (CWallet::FillPSBT
+  # fills non_witness_utxo from any mapWallet transaction; this uses the
+  # wallet's unspent coins only, a narrower set.) Recorded before the Updater
+  # below, which also resolves prevouts from chainstate, something Core does
+  # not do.
+  var coreHasUtxo = newSeq[bool](psbtObj.inputs.len)
+  for i in 0 ..< psbtObj.inputs.len:
+    coreHasUtxo[i] = psbtObj.inputs[i].witnessUtxo.isSome or
+                     psbtObj.inputs[i].nonWitnessUtxo.isSome or
+                     (i < unsignedTx.inputs.len and
+                      unsignedTx.inputs[i].prevOut in w.utxos)
 
   # ------------------------------------------------------------------
   # Updater role: fill UTXO data for every input the wallet can resolve.
@@ -12942,8 +13121,18 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
   for i in 0 ..< psbtObj.inputs.len:
     if psbtObj.inputs[i].witnessUtxo.isSome or
        psbtObj.inputs[i].nonWitnessUtxo.isSome:
+      # A witness_utxo that contradicts a trusted source (the checked
+      # non_witness_utxo or the wallet's own coin) is replaced by it, as
+      # Core's SignPSBTInput sets witness_utxo to the UTXO it used. An
+      # understated amount on our own input must not survive the round trip.
+      if psbtObj.inputs[i].witnessUtxo.isSome and
+         not psbtObj.inputs[i].isSigned():
+        let (trustedPrev, trusted) = resolvePrevOut(i)
+        if trusted and trustedPrev.isSome and
+           trustedPrev.get() != psbtObj.inputs[i].witnessUtxo.get():
+          psbtObj.inputs[i].witnessUtxo = trustedPrev
       continue
-    let prevOpt = resolvePrevOut(i)
+    let prevOpt = resolvePrevOut(i).prev
     if prevOpt.isNone:
       continue
     let prev = prevOpt.get()
@@ -12956,6 +13145,54 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
     # non_witness_utxo via updateInputWithTx.
     psbtObj.inputs[i].witnessUtxo = some(prev)
 
+  # Per-input sighash, resolved as Core's SignPSBTInput does: the caller's
+  # value, or SIGHASH_DEFAULT (0) for a taproot prevout and SIGHASH_ALL (1)
+  # for everything else when the caller gave none.
+  proc requestedSighash(spk: seq[byte]): uint32 =
+    if callerSighash.isSome:
+      return callerSighash.get()
+    if spk.len == 34 and spk[0] == 0x51 and spk[1] == 0x20:
+      return 0'u32
+    1'u32
+
+  # SIGHASH_MISMATCH (Core psbt.cpp SignPSBTInput, "For user safety, the
+  # desired sighash must be provided if the PSBT wants something other than
+  # the default"): a PSBT_IN_SIGHASH_TYPE that differs from the requested
+  # sighash refuses the whole call. Without this a counterparty who sets
+  # NONE on our input got a SIGHASH_NONE signature from a default-args call
+  # and could then redirect every output. Core runs the check for every
+  # unfinalized input with UTXO data, before any key lookup and with or
+  # without `sign` (DescriptorScriptPubKeyMan::FillPSBT), and maps it to
+  # RPC_DESERIALIZATION_ERROR (rpc/util.cpp RPCErrorFromPSBTError).
+  for i in 0 ..< psbtObj.inputs.len:
+    if psbtObj.inputs[i].isSigned() or not coreHasUtxo[i]:
+      continue
+    if psbtObj.inputs[i].sighashType.isNone:
+      continue
+    # The prevout whose type picks the default, in Core's order: the PSBT's
+    # non_witness_utxo, else the wallet's own coin (CWallet::FillPSBT fills
+    # non_witness_utxo from the wallet when absent), else witness_utxo
+    # (SignPSBTInput prefers non_witness_utxo). resolvePrevOut follows the
+    # same order but also reads the wallet's transaction history and falls
+    # back to chainstate, sources coreHasUtxo does not admit, so the check
+    # keeps its own lookup over the sources coreHasUtxo counts.
+    let op = unsignedTx.inputs[i].prevOut
+    var checkSpk: Option[seq[byte]]
+    if psbtObj.inputs[i].nonWitnessUtxo.isSome:
+      let prevTx = psbtObj.inputs[i].nonWitnessUtxo.get()
+      if int(op.vout) < prevTx.outputs.len:
+        checkSpk = some(prevTx.outputs[int(op.vout)].scriptPubKey)
+    elif op in w.utxos:
+      checkSpk = some(w.utxos[op].output.scriptPubKey)
+    elif psbtObj.inputs[i].witnessUtxo.isSome:
+      checkSpk = some(psbtObj.inputs[i].witnessUtxo.get().scriptPubKey)
+    if checkSpk.isNone:
+      continue
+    let wanted = requestedSighash(checkSpk.get())
+    if int64(psbtObj.inputs[i].sighashType.get()) != int64(wanted):
+      raise newRpcError(RpcDeserializationError,
+        "Specified sighash value does not match value stored in PSBT")
+
   # ------------------------------------------------------------------
   # Signer role: materialise the unsigned tx, drive the shared signInput*
   # engine, lift the produced (pubkey -> DER sig) back as a partial sig.
@@ -12966,7 +13203,7 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
       if psbtObj.inputs[i].isSigned():
         continue
 
-      let prevOpt = resolvePrevOut(i)
+      let (prevOpt, prevTrusted) = resolvePrevOut(i)
       if prevOpt.isNone:
         continue
       let prev = prevOpt.get()
@@ -12977,13 +13214,12 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
         continue  # not our key; leave for another signer (Core parity)
       let dkey = keyOpt.get()
 
-      # Per-input sighash override: honour PSBT_IN_SIGHASH_TYPE when present,
-      # else the RPC-level sighashtype.
-      let inHashType =
-        if psbtObj.inputs[i].sighashType.isSome:
-          uint32(psbtObj.inputs[i].sighashType.get())
-        else:
-          hashType
+      # Sign with the requested sighash. A stored PSBT_IN_SIGHASH_TYPE has
+      # already been checked equal to it above, so it never overrides the
+      # caller. Every script signed here is non-taproot, where Core aliases
+      # SIGHASH_DEFAULT to SIGHASH_ALL.
+      let wanted = requestedSighash(spk)
+      let inHashType = if wanted == 0'u32: 0x01'u32 else: wanted
 
       # Build a single-input scratch tx around this input so the existing
       # signers (which sign tx.inputs[idx] in place) operate on a faithful
@@ -13010,7 +13246,12 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
             signedOk = true
         elif spk.len == 25 and spk[0] == 0x76 and spk[1] == 0xa9 and
              spk[2] == 0x14 and spk[23] == 0x88 and spk[24] == 0xac:
-          # P2PKH (legacy)
+          # P2PKH (legacy). A legacy signature commits to neither the amount
+          # nor a checked prevout, so it is only made over trusted data
+          # (Core's require_witness_sig: witness_utxo alone -> INCOMPLETE,
+          # the input stays unsigned).
+          if not prevTrusted:
+            continue
           signInputP2PKH(scratch, i, dkey.extKey.key, dkey.extKey.publicKey,
                          inHashType)
           # scriptSig = <len><derSig><len><pubkey>
@@ -13046,8 +13287,13 @@ proc handleWalletProcessPsbt(rpc: RpcServer, params: JsonNode): JsonNode =
         psbtObj.addPartialSig(i, pub, derSig)
         if redeemForPsbt.len > 0 and psbtObj.inputs[i].redeemScript.len == 0:
           psbtObj.inputs[i].redeemScript = redeemForPsbt
-        # Record the sighash type we signed with (BIP-174 PSBT_IN_SIGHASH_TYPE).
-        if psbtObj.inputs[i].sighashType.isNone:
+        # Record the sighash type we signed with (BIP-174 PSBT_IN_SIGHASH_TYPE)
+        # only when it is neither DEFAULT nor ALL, as Core's SignPSBTInput
+        # does for non-taproot inputs (the only kind signed here; DEFAULT has
+        # been aliased to ALL above). Writing 0x01 for a default sign would
+        # make the mismatch check above refuse a later "DEFAULT" call on this
+        # PSBT, which Core accepts.
+        if psbtObj.inputs[i].sighashType.isNone and inHashType != 0x01'u32:
           psbtObj.inputs[i].sighashType = some(int32(inHashType))
 
   # ------------------------------------------------------------------
@@ -16731,8 +16977,16 @@ const
     ## Core DEFAULT_HTTP_SERVER_TIMEOUT (httpserver.h), libevent's
     ## evhttp_set_timeout.
   RpcMaxConnections* = 64
-    ## Concurrent RPC connections served; past this an accepted socket is
-    ## answered 503 and closed. Core DEFAULT_HTTP_WORKQUEUE (httpserver.h).
+    ## Authenticated requests in flight (read in full, executing or being
+    ## answered); past this a further request is answered 503. Core
+    ## DEFAULT_HTTP_WORKQUEUE (httpserver.h): the depth of the queue of
+    ## parsed, dispatched requests, checked in http_request_cb
+    ## (httpserver.cpp:255). Connections still sending their request do not
+    ## count, so idle local sockets cannot take the slots.
+  RpcHeaderDeadline* = chronos.seconds(30)
+    ## Time allowed for a request's whole request line and headers. The
+    ## per-read RpcServerTimeout alone let a client send one short line every
+    ## 29 s and hold its connection until the 8 KiB budget ran out (~19 h).
 
 func cumulativeHeaderBytes*(soFar: int, line: string): int {.inline.} =
   ## One HTTP line plus its terminating CRLF.
@@ -16780,15 +17034,21 @@ proc processClient(rpc: RpcServer, transp: StreamTransport) {.async.} =
   # -rpcwallet / multi-wallet endpoint convention). "" means no specific wallet.
   var reqPath = ""
   var headerBytes = 0
+  var headerDeadline = Moment.now() + RpcHeaderDeadline
 
   while not transp.closed:
     try:
       if inHeaders:
+        # One deadline for the whole header phase, so trickled lines cannot
+        # hold the connection open past it.
+        let headerTimeLeft = headerDeadline - Moment.now()
+        if headerTimeLeft <= ZeroDuration:
+          break
         # Bounded while reading, not after: an unlimited readLine buffered a
         # whole CRLF-less header line before the cap was checked, from any
         # local UID with no credentials (audit H6: 1 GiB -> 3.1 GB RSS).
         let lineFut = transp.readLine(limit = headerLineReadLimit(headerBytes))
-        if not await lineFut.withTimeout(RpcServerTimeout):
+        if not await lineFut.withTimeout(headerTimeLeft):
           break
         let line = lineFut.read()
         if headersExceedCap(headerBytes, line):
@@ -16821,6 +17081,18 @@ proc processClient(rpc: RpcServer, transp: StreamTransport) {.async.} =
             if not await bodyFut.withTimeout(RpcServerTimeout):
               break
             let body = cast[string](bodyFut.read())
+
+            # The request is now read in full and authenticated: only here does
+            # it take one of the RpcMaxConnections slots, like Core's work
+            # queue (httpserver.cpp:255).
+            if rpc.inFlightRequests >= RpcMaxConnections:
+              await transp.writeStatus("503 Service Unavailable",
+                                       "Work queue depth exceeded")
+              break
+            inc rpc.inFlightRequests
+            # Released however this block exits (answer written, write error,
+            # handler defect): a defer is a try/finally over the rest of it.
+            defer: dec rpc.inFlightRequests
 
             # Yield to the event loop before the synchronous chain-state read so
             # that other pending futures (peer I/O, sync loop heartbeats) are not
@@ -16859,6 +17131,7 @@ proc processClient(rpc: RpcServer, transp: StreamTransport) {.async.} =
           authHeader = ""
           reqPath = ""
           headerBytes = 0
+          headerDeadline = Moment.now() + RpcHeaderDeadline
 
         else:
           let rl = parseHttpRequestLine(line)
@@ -16904,17 +17177,6 @@ proc processClient(rpc: RpcServer, transp: StreamTransport) {.async.} =
       break
 
   await transp.closeWait()
-  dec rpc.activeClients
-
-proc rejectBusyClient(transp: StreamTransport) {.async.} =
-  ## Past RpcMaxConnections: answer like Core's full work queue
-  ## (httpserver.cpp, HTTP_SERVICE_UNAVAILABLE) and close, without reading.
-  try:
-    await transp.writeStatus("503 Service Unavailable",
-                             "Work queue depth exceeded")
-  except CatchableError:
-    discard
-  await transp.closeWait()
 
 proc start*(rpc: RpcServer) {.async.} =
   ## Start the RPC server (binds to localhost only)
@@ -16927,12 +17189,9 @@ proc start*(rpc: RpcServer) {.async.} =
   while rpc.running:
     try:
       let transp = await server.accept()
-      # Counted here, synchronously with accept, so a burst of connects
-      # cannot overshoot the cap before the handlers start running.
-      if rpc.activeClients >= RpcMaxConnections:
-        asyncSpawn rejectBusyClient(transp)
-        continue
-      inc rpc.activeClients
+      # Not counted against RpcMaxConnections here: a connection takes a
+      # slot only once processClient has its whole authenticated request.
+      # Until then it is bounded in time by RpcHeaderDeadline.
       asyncSpawn rpc.processClient(transp)
     except CatchableError as e:
       if rpc.running:
