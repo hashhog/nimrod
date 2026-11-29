@@ -62,6 +62,11 @@ type
                             ## pool-wide insertion order (Mempool.nextGraphIndex).
                             ## Core's trim breaks feerate ties by GraphIndex
                             ## order (trimReorgClusters).
+    entrySequence*: uint64  ## Core CTxMemPoolEntry::entry_sequence: the pool's
+                            ## sequence number when the entry was added (0 for
+                            ## a bypassLimits re-add from a reorg).  getdata
+                            ## serves the tx to a peer only when this is below
+                            ## that peer's last tx-inv sequence (infoForRelay).
 
   ## Optional caller-supplied knobs for acceptTransaction.  Mirrors a subset of
   ## Bitcoin Core's `ATMPArgs` (validation.cpp:594-) — only the parts that are
@@ -160,6 +165,11 @@ type
     ## m_entries (txgraph.cpp AddTransaction), so its GraphIndex follows
     ## insertion order until removals are compacted away.
     nextGraphIndex: uint64
+    ## Core CTxMemPool::m_sequence_number (starts at 1): stamped on every new
+    ## entry and copied into a peer's lastInvSequence whenever we send that
+    ## peer a tx inv, so getdata can tell "in the pool before the last inv to
+    ## you" from "added since" (Core FindTxForGetData / info_for_relay).
+    sequenceNumber: uint64
 
 const
   ## Core MAX_DISCONNECTED_TX_POOL_BYTES (kernel/disconnected_transactions.h).
@@ -328,7 +338,8 @@ proc newMempool*(chainState: ChainState, params: ConsensusParams,
     lastRollingFeeUpdate: mempoolUnixTime(),
     incrementalRelayFeeRate: incrementalRelayFeeRate,
     expiryHours: expiryHours,
-    feeDeltas: initTable[TxId, int64]()
+    feeDeltas: initTable[TxId, int64](),
+    sequenceNumber: 1
   )
   # Keep the pool consistent with the chain from inside every connect /
   # disconnect / reorg (Core ConnectTip / DisconnectTip /
@@ -359,6 +370,22 @@ proc get*(mp: Mempool, txid: TxId): Option[MempoolEntry] =
   else:
     none(MempoolEntry)
 
+proc getSequence*(mp: Mempool): uint64 =
+  ## Core CTxMemPool::GetSequence: the sequence number the next entry gets.
+  ## Every entry already in the pool has a smaller one.
+  mp.sequenceNumber
+
+proc infoForRelay*(mp: Mempool, txid: TxId,
+                   lastInvSequence: uint64): Option[MempoolEntry] =
+  ## Core CTxMemPool::info_for_relay (txmempool.h:529): the entry only if it
+  ## entered the pool before the last tx inv sent to the requesting peer
+  ## (entry_sequence < last_sequence).  A tx added after that inv was never
+  ## announced to the peer and is not served to it.
+  if txid in mp.entries and mp.entries[txid].entrySequence < lastInvSequence:
+    some(mp.entries[txid])
+  else:
+    none(MempoolEntry)
+
 proc containsWtxid*(mp: Mempool, wtxid: TxId): bool =
   ## BIP-339: is a transaction with this wtxid in the mempool?
   ## For non-segwit txs wtxid == txid, so `byWtxid` covers both namespaces.
@@ -374,6 +401,14 @@ proc getByWtxid*(mp: Mempool, wtxid: TxId): Option[MempoolEntry] =
     some(mp.entries[txidOpt])
   else:
     none(MempoolEntry)
+
+proc infoForRelayByWtxid*(mp: Mempool, wtxid: TxId,
+                          lastInvSequence: uint64): Option[MempoolEntry] =
+  ## infoForRelay for a MSG_WTX getdata: resolve the wtxid, then apply the
+  ## same entered-before-the-last-inv gate.
+  let e = mp.getByWtxid(wtxid)
+  if e.isSome and e.get().entrySequence < lastInvSequence: e
+  else: none(MempoolEntry)
 
 proc getTransaction*(mp: Mempool, txid: TxId): Option[Transaction] =
   if txid in mp.entries:
@@ -1803,9 +1838,15 @@ proc acceptTransactionWithArgs*(mp: Mempool, tx: Transaction,
     ancestorCount: ancestorCount,
     ancestorSize: ancestorSize,
     sigopCost: txSigopCost,
-    graphIndex: mp.nextGraphIndex
+    graphIndex: mp.nextGraphIndex,
+    # Core validation.cpp:921-923: entry_sequence is 0 under bypass_limits
+    # (a reorg re-add), so a tx from a disconnected block is servable to any
+    # peer; otherwise the pool's current sequence number.
+    entrySequence: (if args.bypassLimits: 0'u64 else: mp.sequenceNumber)
   )
   inc mp.nextGraphIndex
+  # Core GetAndIncrementSequence (validation.cpp:1312/1418) on every add.
+  inc mp.sequenceNumber
 
   # Usage accounting needs the cluster the new tx joins, measured before and
   # after it is linked in (a child can bridge several clusters on reorg).
@@ -3679,6 +3720,7 @@ proc acceptPackage*(mp: Mempool, txns: seq[Transaction],
             directConflicts.incl(c)
         var replacedIds = initHashSet[TxId]()
         var restoreOnFailure: seq[Transaction]
+        var restoreSeq = initTable[TxId, uint64]()
         var rbfOk = true
         if allowReplacement and directConflicts.len > 0:
           let rbf = mp.packageRbfChecks(subTxns, directConflicts)
@@ -3697,6 +3739,10 @@ proc acceptPackage*(mp: Mempool, txns: seq[Transaction],
                 for a in mp.calculateAncestors(mp.entries[c].tx):
                   watch.incl(a)
             let snapshot = mp.topoOrder(watch)
+            for tx in snapshot:
+              let id = tx.txid()
+              if id in mp.entries:
+                restoreSeq[id] = mp.entries[id].entrySequence
             mp.removeConflicts(replacedIds)
             for tx in snapshot:
               if tx.txid() notin mp.entries:
@@ -3721,6 +3767,12 @@ proc acceptPackage*(mp: Mempool, txns: seq[Transaction],
             mp.removeTransaction(inserted[k])
           for removedTx in restoreOnFailure:
             discard acceptTransactionWithArgs(mp, removedTx, crypto, restoreArgs)
+            # The restore re-adds under bypassLimits (sequence 0); give each
+            # entry back the sequence it had, so the rollback does not make
+            # a tx no peer was told about servable to every peer.
+            let id = removedTx.txid()
+            if id in mp.entries and id in restoreSeq:
+              mp.entries[id].entrySequence = restoreSeq[id]
         else:
           for id in replacedIds:
             result.replaced.add(id)
