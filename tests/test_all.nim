@@ -374,6 +374,7 @@ const IncludedTests = [
   "test_wallet_dispatch",
   "test_wallet_fallbackfee",
   "test_wallet_persist",
+  "test_cffix_listdescriptors_private",
   "test_wallet_phase2_segwitv0",
   "test_wallet_warnings_field",
   "test_walletprocesspsbt",
