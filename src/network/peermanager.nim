@@ -56,12 +56,24 @@ const
   #    (Core MAX_PCT_ADDR_TO_SEND); the effective cap is the min of the two.
   MaxAddrToSend* = 1000        # Core MAX_ADDR_TO_SEND
   MaxPctAddrToSend* = 23       # Core MAX_PCT_ADDR_TO_SEND
+  # Core CConnman::GetAddresses (net.cpp:3734-3735): a getaddr reply is cached
+  # per network for 21 h plus a random 0-6 h, so reconnecting cannot scrape
+  # the whole store with its real timestamps.
+  GetAddrCacheBaseSec* = 21'i64 * 3600
+  GetAddrCacheJitterSec* = 6'i64 * 3600
   # Inbound addr-message rate limiting (token bucket; Core net_processing.cpp):
   #  - MaxAddrRatePerSecond: bucket refill rate (Core MAX_ADDR_RATE_PER_SECOND).
   #  - MaxAddrProcessingTokenBucket: soft cap on accumulated tokens
   #    (Core MAX_ADDR_PROCESSING_TOKEN_BUCKET = MAX_ADDR_TO_SEND).
   MaxAddrRatePerSecond* = 0.1
   MaxAddrProcessingTokenBucket* = 1000.0
+  # Cap on EACH flat address store (knownAddresses, knownAddressesV2).  Core
+  # keeps addresses only in AddrMan's fixed-size tables (NEW 1024x64 + TRIED
+  # 256x64 = 81,920 slots); these seqs had no bound at all.  16,384 (the size
+  # of Core's TRIED table) still lets a getaddr reply reach MaxAddrToSend
+  # (23% of 4,348 already does).  When a store is full a new address replaces
+  # a random stored one, so the store keeps taking fresh addresses.
+  MaxKnownAddresses* = 16384
   # 3F FIX: relay gate — Core net_processing.cpp:5688 only relays addr/addrv2
   # when the incoming message has <= 10 entries (large responses are getaddr
   # replies and must NOT be forwarded).
@@ -72,7 +84,6 @@ const
   DefaultMaxInbound* = 117
   DEFAULT_MAX_CONNECTIONS* = 125
   DEFAULT_BIND_HOSTS* = ["0.0.0.0", "::"]
-  NetgroupKey* = 0x6c0edd8036ef4036'u64  # SHA256("netgroup")[0:8]
   # BIP-324: cap the v1-only address cache.  Mirrors clearbit's
   # V2_FALLBACK_CACHE_MAX = 4096.  Bounded so a churn-y network doesn't
   # leak memory; eviction is a single-pop on insert when full.
@@ -111,10 +122,17 @@ type
     keyedNetGroup*: uint64
     noBan*: bool
 
+  KnownAddrKey* = tuple[ip: array[16, byte], port: uint16]
+
   InFlightBlock* = object
     hash*: BlockHash
     peer*: Peer
     requestTime*: Time
+
+  GetAddrCacheEntry* = object
+    addrs*: seq[TimestampedAddr]
+    expiry*: int64              # unix seconds; redrawn once now > expiry
+    storeSize*: int             # knownAddresses.len when drawn
 
   PeerManager* = ref object
     peers*: Table[string, Peer]
@@ -130,6 +148,18 @@ type
     ## addrv2 messages here (they cannot be represented in the legacy 16-byte
     ## NetAddress format).  Relayed as addrv2 to peers that signaled wantsAddrV2.
     knownAddressesV2*: seq[TimestampedAddrV2]
+    ## Hash indexes over the two stores above: (ip, port) / addrv2 key ->
+    ## position in the seq.  O(1) dedup instead of a linear scan per address.
+    ## Both seqs are capped at MaxKnownAddresses.  Kept in step by
+    ## storeKnownAddress / storeKnownAddressV2; re-synced from the seq if a
+    ## caller appended to the seq directly.
+    knownAddrIndex*: Table[KnownAddrKey, int]
+    knownAddrV2Index*: Table[string, int]
+    knownAddrIndexedLen: int
+    knownAddrV2IndexedLen: int
+    ## Cached getaddr replies, keyed by the requesting peer's network
+    ## (Core m_addr_response_caches, net.cpp:3702-3738).
+    getAddrCache*: Table[string, GetAddrCacheEntry]
     ## AXIS #2: Core-bucketed address manager (CAddrMan).  knownAddresses above
     ## stays as the rich getnodeaddresses/addr-sharing metadata store; this
     ## table is the NEW[1024][64]/TRIED[256][64] placement + anti-Sybil engine +
@@ -166,7 +196,10 @@ type
     dataDir*: string
     # Eclipse protection state
     outboundNetGroups*: HashSet[NetGroup]  # Network groups of current outbound peers
-    netgroupKey*: uint64
+    netgroupKey*: NetgroupSeed
+      ## Per-process random SipHash key for the keyed netgroup (Core
+      ## CConnman nSeed0/nSeed1).  Never a constant: a public key makes the
+      ## eviction-protected netgroups the same, and known, on every node.
     # ASN-aware eclipse protection (FIX-51 / W115 G25+G27)
     # When an asmap file is loaded this manager yields ASN-keyed groups instead
     # of /16 or /32 prefixes, mirroring Bitcoin Core's CConnman::m_netgroupman.
@@ -196,6 +229,11 @@ type
     # -cjdnsreachable; CConnman::m_proxy_for_net.
     proxyManager*: proxy_mod.ProxyManager
     cjdnsReachable*: bool
+    # Returns the mempool's current sequence number (Core CTxMemPool::GetSequence).
+    # broadcastTx and each peer's trickle round (trickleTxInvSequence) copy it
+    # into Peer.lastInvSequence so getdata serves only txs announced before it
+    # (Core FindTxForGetData).  Wired by wireMempoolSequence in nimrod.nim.
+    mempoolSequence*: proc(): uint64 {.gcsafe, raises: [].}
     # The `addnode`-managed persistent-peer list, keyed by the exact node string
     # the operator supplied. Mirrors Bitcoin Core's CConnman::m_added_node_params
     # (src/net.cpp): membership is what addnode "add"/"remove" toggle, and the
@@ -503,7 +541,7 @@ proc newPeerManager*(params: ConsensusParams,
     running: false,
     dataDir: dataDir,
     outboundNetGroups: initHashSet[NetGroup](),
-    netgroupKey: NetgroupKey,
+    netgroupKey: newNetgroupSeed(),
     # Use provided NetGroupManager or a no-asmap fallback.
     # Reference: bitcoin-core/src/net.cpp CConnman constructor passes m_netgroupman
     netGroupManager: if netGroupMgr != nil: netGroupMgr else: newNetGroupManager(),
@@ -1326,43 +1364,73 @@ proc startOutboundConnections*(pm: PeerManager) {.async.} =
 proc tryEvictInbound(pm: PeerManager): Option[string] =
   ## Try to select an inbound peer to evict
   ## Returns peer key if eviction candidate found
+  ##
+  ## Candidates are EVERY inbound socket in pm.peers that is not already
+  ## disconnecting, handshaked or not. Core CConnman::AttemptToEvictConnection
+  ## (net.cpp:1689) walks all of m_nodes (skipping only fDisconnect), and
+  ## inboundCount -- which decides that eviction is needed -- counts half-open
+  ## sockets too. Drawing only from extendedPeers (filled after the handshake)
+  ## meant a flood of raw TCP connects that never send VERSION made every new
+  ## connect evict an established honest peer.
   var candidates: seq[EvictionCandidate]
+  var keys: seq[string]   # keys[i] is the pm.peers key of candidates[i]
 
-  var peerId: int64 = 0
-  for key, ext in pm.extendedPeers:
-    if ext.connType != pctInbound:
+  for key, peer in pm.peers:
+    if peer.direction != pdInbound or peer.state == psDisconnected:
       continue
 
-    let ip = parseIpAddr(ext.peer.address)
-    candidates.add(EvictionCandidate(
-      id: peerId,
-      address: ext.peer.address,
-      connected: ext.connectedTime,
-      minPingTime: ext.minPingTime,
-      lastBlockTime: ext.lastBlockTime,
-      lastTxTime: ext.lastTxTime,
-      relevantServices: (ext.peer.services and (NodeNetwork or NodeWitness)) != 0,
-      relayTxs: true,  # TODO: track this properly
-      bloomFilter: false,
-      keyedNetGroup: ext.keyedNetGroup,
-      preferEvict: false,
-      isLocal: ip.isLocal(),
-      netGroup: ext.netGroup,
-      noBan: ext.noBan,
-      connType: ctInbound
-    ))
-    inc peerId
+    let ip = parseIpAddr(peer.address)
+    if key in pm.extendedPeers:
+      let ext = pm.extendedPeers[key]
+      if ext.connType != pctInbound:
+        continue
+      candidates.add(EvictionCandidate(
+        id: int64(keys.len),
+        address: peer.address,
+        connected: ext.connectedTime,
+        minPingTime: ext.minPingTime,
+        lastBlockTime: ext.lastBlockTime,
+        lastTxTime: ext.lastTxTime,
+        relevantServices: (peer.services and (NodeNetwork or NodeWitness)) != 0,
+        relayTxs: true,  # TODO: track this properly
+        bloomFilter: false,
+        keyedNetGroup: ext.keyedNetGroup,
+        preferEvict: false,
+        isLocal: ip.isLocal(),
+        netGroup: ext.netGroup,
+        noBan: ext.noBan,
+        connType: ctInbound
+      ))
+    else:
+      # Half-open (psConnected / psHandshaking): no VERSION yet, so -- as in
+      # Core for a node that has not finished the handshake -- no ping sample
+      # (max), no block/tx time (epoch), no wanted services and no tx relay.
+      # It earns none of the usefulness protections; it still gets the
+      # netgroup, network and uptime ones every candidate gets.
+      candidates.add(EvictionCandidate(
+        id: int64(keys.len),
+        address: peer.address,
+        connected: peer.connectedAt,
+        minPingTime: initDuration(seconds = int64.high div 1_000_000_000),
+        lastBlockTime: Time(),
+        lastTxTime: Time(),
+        relevantServices: false,
+        relayTxs: false,
+        bloomFilter: false,
+        keyedNetGroup: getKeyedNetGroup(ip, pm.netgroupKey),
+        preferEvict: false,
+        isLocal: ip.isLocal(),
+        netGroup: getNetGroupAsn(pm.netGroupManager, ip),
+        noBan: false,
+        connType: ctInbound
+      ))
+    keys.add(key)
 
   let evictIdOpt = selectNodeToEvict(candidates)
   if evictIdOpt.isSome:
     let evictId = evictIdOpt.get()
-    # Find the key for this ID
-    var idx: int64 = 0
-    for key, ext in pm.extendedPeers:
-      if ext.connType == pctInbound:
-        if idx == evictId:
-          return some(key)
-        inc idx
+    if evictId >= 0 and evictId < int64(keys.len):
+      return some(keys[evictId])
 
   return none(string)
 
@@ -1575,12 +1643,24 @@ proc saveAnchors*(pm: PeerManager) =
     pm.anchorList.isDirty = true
     pm.anchorList.save()
 
+proc isBlockRelayOnly*(pm: PeerManager, peer: Peer): bool =
+  ## True when `peer` is an outbound block-relay-only connection (Core:
+  ## peer.GetTxRelay() == nullptr).
+  if pm == nil or peer == nil:
+    return false
+  let key = peerKey(peer)
+  key in pm.extendedPeers and pm.extendedPeers[key].connType == pctBlockRelayOnly
+
 proc broadcastTx*(pm: PeerManager, tx: Transaction) {.async.} =
   ## Broadcast a transaction to all ready peers.
   ## G20 (BIP-339): wtxid-relay peers receive invWtx (MSG_WTX=5) with the
   ## wtxid; legacy peers receive invTx (MSG_TX=1) with the txid.
   let wtxidHash = array[32, byte](tx.wtxid())
   let txidHash  = array[32, byte](tx.txid())
+  # Read once: the tx being announced is already in the pool, so its entry
+  # sequence is below this.
+  let invSequence =
+    if pm.mempoolSequence != nil: pm.mempoolSequence() else: 0'u64
 
   for peer in pm.getReadyPeers():
     let (itemType, itemHash) =
@@ -1590,9 +1670,40 @@ proc broadcastTx*(pm: PeerManager, tx: Transaction) {.async.} =
         (invTx, txidHash)
     let inv = @[InvVector(invType: itemType, hash: itemHash)]
     let msg = newInv(inv)
+    # Core SendMessages: once a tx inv goes to this peer, every tx already in
+    # the pool may be fetched by it (FindTxForGetData).
+    peer.noteTxInvSent(invSequence)
     # Per-peer and concurrent: one peer that stopped reading must not delay
     # every other peer's relay (the send itself is bounded, Peer.sendBytes).
     asyncSpawn spawnSafe(peer.sendMessage(msg))
+
+const
+  ## Core net_processing.cpp:165-169: mean trickle interval per direction.
+  InboundInventoryBroadcastInterval* = 5.0   ## seconds
+  OutboundInventoryBroadcastInterval* = 2.0  ## seconds
+
+proc trickleTxInvSequence*(pm: PeerManager, now: chronos.Moment) =
+  ## Core SendMessages trickle round (net_processing.cpp:5977-6087): when a
+  ## tx-relay peer's m_next_inv_send_time has passed, the round ends with
+  ## m_last_inv_sequence = mempool.GetSequence() whether or not it sent an
+  ## inv, and the next round is scheduled an exponential delay away (mean 5 s
+  ## inbound, 2 s outbound).  nimrod announces txs at once (broadcastTx), so
+  ## this round moves the sequence for peers that connected after a tx entered
+  ## the pool (or on a quiet pool), letting them fetch it one round later as
+  ## from Core.  Block-relay-only peers have no TxRelay in Core and are skipped.
+  if pm.mempoolSequence == nil:
+    return
+  let seqNow = pm.mempoolSequence()
+  for peer in pm.getReadyPeers():
+    if pm.isBlockRelayOnly(peer):
+      continue
+    if peer.nextInvSendTime < now:
+      peer.noteTxInvSent(seqNow)
+      let mean =
+        if peer.direction == pdInbound: InboundInventoryBroadcastInterval
+        else: OutboundInventoryBroadcastInterval
+      let r = max(nodeRng().rand(1.0), 1e-10)
+      peer.nextInvSendTime = now + chronos.milliseconds(int(-ln(r) * mean * 1000.0))
 
 proc selectBlockAnnouncement*(
   header: BlockHeader,
@@ -1626,8 +1737,17 @@ proc broadcastBlock*(pm: PeerManager, blk: Block) {.async.} =
     asyncSpawn spawnSafe(peer.sendMessage(msg))
 
 proc broadcastInventory*(pm: PeerManager, inventory: seq[InvVector]) {.async.} =
+  var hasTx = false
+  for it in inventory:
+    if it.invType == invTx or it.invType == invWitnessTx or it.invType == invWtx:
+      hasTx = true
+      break
+  let invSequence =
+    if hasTx and pm.mempoolSequence != nil: pm.mempoolSequence() else: 0'u64
   let msg = newInv(inventory)
   for peer in pm.getReadyPeers():
+    if hasTx:
+      peer.noteTxInvSent(invSequence)
     asyncSpawn spawnSafe(peer.sendMessage(msg))
 
 # NOTE(2026-08-27, meta #72): a `buildBlockLocator*(pm, tip)` helper used to
@@ -1797,10 +1917,43 @@ proc pingPeers(pm: PeerManager) {.async.} =
   ## uses, so the keepalive and an RPC-triggered ping emit identical BIP-31 PINGs.
   await pm.sendPingsNow()
 
+proc getAddrEligible*(pm: PeerManager, peer: Peer): bool =
+  ## Core sends getaddr only to outbound peers that take part in addr relay,
+  ## never to inbound or block-relay-only connections (net_processing.cpp:
+  ## 3750-3767, `if (!pfrom.IsInboundConn()) send_getaddr =
+  ## SetupAddressRelay(...)`, which is false for block-relay-only).  Core
+  ## does send it to a feeler but disconnects the feeler in the same VERSION
+  ## handler (:3801-3804), so no reply is ever read; feelers are skipped here.
+  if peer.direction == pdInbound:
+    return false
+  let key = peerKey(peer)
+  if key in pm.extendedPeers and
+      pm.extendedPeers.getOrDefault(key).connType in {pctBlockRelayOnly, pctFeeler}:
+    return false
+  true
+
+proc noteGetAddrSent*(pm: PeerManager, peer: Peer) =
+  ## We are sending `peer` a getaddr: accept up to MaxAddrToSend more addrs in
+  ## its reply, beyond the processing-bucket cap (Core net_processing.cpp:
+  ## 3762-3767, `m_addr_token_bucket += MAX_ADDR_TO_SEND`).  Core sends getaddr
+  ## once per connection; nimrod re-sends periodically, so the top-up is
+  ## applied only the first time on a connection.  A peer Core would never
+  ## send getaddr to (getAddrEligible) gets no top-up: otherwise an inbound
+  ## host could wait for the tick, send 1000 addrs, reconnect and repeat.
+  if peer.getaddrSent or not pm.getAddrEligible(peer):
+    return
+  peer.getaddrSent = true
+  peer.addrTokenBucket += float64(MaxAddrToSend)
+
 proc requestAddresses(pm: PeerManager) {.async.} =
   let msg = newGetAddr()
   # Spawned per peer: runs in the PM main loop (see sendPingsNow).
   for peer in pm.getReadyPeers():
+    if not pm.getAddrEligible(peer):
+      continue
+    # Make room for the reply before it can arrive (Core adds the tokens
+    # when it pushes GETADDR, net_processing.cpp:3767).
+    pm.noteGetAddrSent(peer)
     asyncSpawn spawnSafe(peer.sendMessage(msg))
 
 proc tryFeelerConnection*(pm: PeerManager) {.async.} =
@@ -1890,6 +2043,9 @@ proc mainLoop*(pm: PeerManager) {.async.} =
           discard
       lastAddrDump = now
 
+    # Trickle rounds: let each due peer fetch what is in the pool now.
+    pm.trickleTxInvSequence(nowMoment)
+
     # Run stale peer checks every second (the functions handle their own intervals)
     if nowMoment - lastStalePeerCheck >= chronos.seconds(1):
       await pm.runStalePeerChecks()
@@ -1928,6 +2084,83 @@ proc stop*(pm: PeerManager) =
   pm.extendedPeers.clear()
   pm.outboundNetGroups.clear()
 
+proc knownAddrV2Key(ta: TimestampedAddrV2): string =
+  ## Dedup key for the addrv2 store: network id, address bytes, port.
+  template addBytes(bs: untyped) =
+    for b in bs: result.add char(b)
+  result = newStringOfCap(36)
+  result.add char(ord(ta.address.networkId))
+  case ta.address.networkId
+  of netIPv4: addBytes(ta.address.ipv4)
+  of netIPv6: addBytes(ta.address.ipv6)
+  of netTorV2: addBytes(ta.address.torv2)
+  of netTorV3: addBytes(ta.address.torv3)
+  of netI2P: addBytes(ta.address.i2p)
+  of netCJDNS: addBytes(ta.address.cjdns)
+  result.add char(ta.port and 0xFF)
+  result.add char(ta.port shr 8)
+
+proc syncKnownAddrIndex(pm: PeerManager) =
+  ## Rebuild the legacy index if the seq was changed without going through
+  ## storeKnownAddress (tests append to it directly).
+  if pm.knownAddrIndexedLen == pm.knownAddresses.len and
+      pm.knownAddrIndex.len <= pm.knownAddresses.len:
+    return
+  pm.knownAddrIndex.clear()
+  for i, na in pm.knownAddresses:
+    discard pm.knownAddrIndex.hasKeyOrPut((na.ip, na.port), i)
+  pm.knownAddrIndexedLen = pm.knownAddresses.len
+
+proc syncKnownAddrV2Index(pm: PeerManager) =
+  if pm.knownAddrV2IndexedLen == pm.knownAddressesV2.len and
+      pm.knownAddrV2Index.len <= pm.knownAddressesV2.len:
+    return
+  pm.knownAddrV2Index.clear()
+  for i, ta in pm.knownAddressesV2:
+    discard pm.knownAddrV2Index.hasKeyOrPut(knownAddrV2Key(ta), i)
+  pm.knownAddrV2IndexedLen = pm.knownAddressesV2.len
+
+proc storeKnownAddress*(pm: PeerManager, na: NetAddress): bool =
+  ## Put `na` in the flat legacy store unless its (ip, port) is already there.
+  ## O(1).  At MaxKnownAddresses a random stored entry is replaced, so the
+  ## store is bounded.  true when `na` was stored.
+  pm.syncKnownAddrIndex()
+  let key: KnownAddrKey = (na.ip, na.port)
+  if key in pm.knownAddrIndex:
+    return false
+  if pm.knownAddresses.len < MaxKnownAddresses:
+    pm.knownAddrIndex[key] = pm.knownAddresses.len
+    pm.knownAddresses.add(na)
+  else:
+    let slot = nodeRng().rand(pm.knownAddresses.len - 1)
+    let old = pm.knownAddresses[slot]
+    let oldKey: KnownAddrKey = (old.ip, old.port)
+    if pm.knownAddrIndex.getOrDefault(oldKey, -1) == slot:
+      pm.knownAddrIndex.del(oldKey)
+    pm.knownAddresses[slot] = na
+    pm.knownAddrIndex[key] = slot
+  pm.knownAddrIndexedLen = pm.knownAddresses.len
+  true
+
+proc storeKnownAddressV2*(pm: PeerManager, ta: TimestampedAddrV2): bool =
+  ## Same as storeKnownAddress for the addrv2 (Tor v3 / I2P / CJDNS) store.
+  pm.syncKnownAddrV2Index()
+  let key = knownAddrV2Key(ta)
+  if key in pm.knownAddrV2Index:
+    return false
+  if pm.knownAddressesV2.len < MaxKnownAddresses:
+    pm.knownAddrV2Index[key] = pm.knownAddressesV2.len
+    pm.knownAddressesV2.add(ta)
+  else:
+    let slot = nodeRng().rand(pm.knownAddressesV2.len - 1)
+    let oldKey = knownAddrV2Key(pm.knownAddressesV2[slot])
+    if pm.knownAddrV2Index.getOrDefault(oldKey, -1) == slot:
+      pm.knownAddrV2Index.del(oldKey)
+    pm.knownAddressesV2[slot] = ta
+    pm.knownAddrV2Index[key] = slot
+  pm.knownAddrV2IndexedLen = pm.knownAddressesV2.len
+  true
+
 proc addKnownAddress*(pm: PeerManager, address: NetAddress,
                       source: array[16, byte] = default(array[16, byte])) =
   ## Add address to the known-address pool.
@@ -1941,7 +2174,7 @@ proc addKnownAddress*(pm: PeerManager, address: NetAddress,
   # stamp the connect/advertise time so getnodeaddresses emits a real `time`.
   if a.lastSeen == 0:
     a.lastSeen = uint32(epochTime().int)
-  pm.knownAddresses.add(a)
+  discard pm.storeKnownAddress(a)
   # AXIS #2: also place the address in the Core-bucketed addrman (NEW table).
   # The source group defaults to the address itself (self-announce) when the
   # caller has no source peer.  This is the anti-Sybil + persistence engine;
@@ -2134,71 +2367,90 @@ proc injectKnownAddress*(pm: PeerManager, address: string, port: uint16,
       discard pm.addrMan.good(ipBytes, port, getTime().toUnix(),
                               pm.netGroupManager)
   # Dedup by ip+port (mirrors the addr-message insert path).
-  for ka in pm.knownAddresses:
-    if ka.ip == ipBytes and ka.port == port:
-      return true
-  pm.knownAddresses.add(NetAddress(
+  discard pm.storeKnownAddress(NetAddress(
     services: services,
     ip: ipBytes,
     port: port,
     lastSeen: stamp))
   true
 
-proc relayAddresses(pm: PeerManager, source: Peer) =
-  ## Relay addresses to up to 2 random peers (not back to source).
-  ## BUG-7 FIX (W117): peers that signaled wantsAddrV2 receive addrv2;
-  ## others receive the legacy addr message.  Mirrors Core's
-  ## CConnman::RelayAddress() which calls PushAddress with CAddress → addrv2 or
-  ## addr depending on the peer's SENDADDRV2 negotiation state.
+proc relayAddresses(pm: PeerManager, source: Peer,
+                    received: seq[TimestampedAddrV2]) =
+  ## Relay the addresses `source` just sent us, each to up to 2 other peers
+  ## that can carry it, with the address's own timestamp.  Mirrors Core
+  ## ProcessAddrs -> RelayAddress (net_processing.cpp:5690-5693, :2277-2324):
+  ## the caller passes only the entries that spent a token and are routable
+  ## and recent, from a message of <= 10 entries.  Core picks 2 peers per
+  ## address among those with IsAddrCompatible (an addrv2-only network such as
+  ## Tor v3 / I2P / CJDNS goes only to peers that sent sendaddrv2) and batches
+  ## them per peer (m_addrs_to_send); here the per-peer batch is sent at once.
+  ## BUG-7 FIX (W117): peers that signaled wantsAddrV2 receive addrv2, others
+  ## the legacy addr message.
+  ##
+  ## Before 2026-11 this ignored what was received and sent the first 10
+  ## stored addresses stamped `now` to 2 random peers on every 1-10 entry
+  ## message, so any peer could make us re-advertise our oldest addresses as
+  ## fresh, and an address it announced was never passed on.
+  if received.len == 0:
+    return
   var candidates: seq[Peer]
   for _, p in pm.peers:
-    if p != source and p.isConnected() and not p.closing:
+    # psReady: Core sets up addr relay during the VERSION/VERACK exchange, so
+    # a peer still handshaking is not a target.
+    if p != source and p.isConnected() and p.state == psReady and
+        not p.closing:
+      # Core relays only to peers with m_addr_relay_enabled, which
+      # SetupAddressRelay never sets on a block-relay-only connection: sending
+      # a peer's own address there would let it spot our hidden links.
+      let key = peerKey(p)
+      if key in pm.extendedPeers and
+          pm.extendedPeers.getOrDefault(key).connType == pctBlockRelayOnly:
+        continue
       candidates.add(p)
   if candidates.len == 0:
     return
-  nodeRng().shuffle(candidates)
-  let n = min(2, candidates.len)
+  var batches = newSeq[seq[TimestampedAddrV2]](candidates.len)
+  for ta in received:
+    let legacyOk = ta.address.isAddrV1Compatible()
+    var compatible: seq[int]
+    for i, p in candidates:
+      if p.wantsAddrV2 or legacyOk:
+        compatible.add(i)
+    nodeRng().shuffle(compatible)
+    for k in 0 ..< min(2, compatible.len):
+      batches[compatible[k]].add(ta)
+  for i, p in candidates:
+    if batches[i].len == 0:
+      continue
+    if p.wantsAddrV2:
+      asyncSpawn spawnSafe(p.sendMessage(newAddrV2(batches[i])))
+    else:
+      var legacy: seq[TimestampedAddr]
+      for ta in batches[i]:
+        let la = toLegacyTimestampedAddr(ta)
+        if la.isSome:
+          legacy.add(la.get())
+      if legacy.len > 0:
+        asyncSpawn spawnSafe(p.sendMessage(newAddr(legacy)))
 
-  # Build legacy addr payload (IPv4/IPv6 only)
-  let addrCount = min(10, pm.knownAddresses.len)
-  var legacyMsg: P2PMessage
-  if addrCount > 0:
-    var timestamped: seq[TimestampedAddr]
-    for i in 0..<addrCount:
-      let a = pm.knownAddresses[i]
-      timestamped.add(TimestampedAddr(
-        timestamp: uint32(epochTime().int),
-        address: a
-      ))
-    legacyMsg = newAddr(timestamped)
-
-  # Build addrv2 payload (all network types: IPv4/IPv6 + Tor/I2P/CJDNS)
-  let v2Count = min(10, pm.knownAddressesV2.len + pm.knownAddresses.len)
-  var v2Msg: P2PMessage
-  if v2Count > 0:
-    var v2addrs: seq[TimestampedAddrV2]
-    # Add Tor/I2P/CJDNS addresses first
-    let privCount = min(10, pm.knownAddressesV2.len)
-    for i in 0..<privCount:
-      v2addrs.add(pm.knownAddressesV2[i])
-    # Fill remaining slots from IPv4/IPv6
-    let ipCount = min(10 - v2addrs.len, pm.knownAddresses.len)
-    for i in 0..<ipCount:
-      v2addrs.add(toTimestampedAddrV2(
-        TimestampedAddr(
-          timestamp: uint32(epochTime().int),
-          address: pm.knownAddresses[i]
-        )
-      ))
-    if v2addrs.len > 0:
-      v2Msg = newAddrV2(v2addrs)
-
-  for i in 0..<n:
-    let p = candidates[i]
-    if p.wantsAddrV2 and v2Msg.kind == mkAddrV2:
-      asyncSpawn spawnSafe(p.sendMessage(v2Msg))
-    elif addrCount > 0:
-      asyncSpawn spawnSafe(p.sendMessage(legacyMsg))
+proc isRelayableReceived(ta: TimestampedAddrV2, nowSec: uint32): bool =
+  ## Core ProcessAddrs relay gate per address (net_processing.cpp:5690):
+  ## `addr.nTime > current_time - 10min && addr.IsRoutable()` (the message
+  ## size gate is applied by the caller).  `ta.timestamp` is the already
+  ## clamped value, as in Core.  Core also skips, before relay, an address
+  ## whose services are not useful (:5672-5673, `!MayHaveUsefulAddressDB &&
+  ## !HasAllDesirableServiceFlags`); every desirable set includes NODE_NETWORK
+  ## or NODE_NETWORK_LIMITED, so that is "has neither flag".
+  if (ta.services and (NodeNetwork or NodeNetworkLimited)) == 0:
+    return false
+  if ta.timestamp <= nowSec - 600'u32:
+    return false
+  let legacy = toLegacyTimestampedAddr(ta)
+  if legacy.isSome:
+    return isRoutable(legacy.get().address.ip)
+  # Tor v3 / I2P / CJDNS are routable (Core CNetAddr::IsRoutable); a
+  # deprecated torv2 entry never reaches here (isValid rejects it).
+  ta.address.isValid()
 
 proc buildGetAddrResponse*(pm: PeerManager, peer: Peer): seq[TimestampedAddr] =
   ## Build the addr-message payload to send in reply to a peer's getaddr,
@@ -2224,11 +2476,42 @@ proc buildGetAddrResponse*(pm: PeerManager, peer: Peer): seq[TimestampedAddr] =
   if cap > MaxAddrToSend:
     cap = MaxAddrToSend
   let count = min(total, cap)
+  # Core GetAddresses (net.cpp:3702-3738): one cached reply per network,
+  # redrawn after 21 h + rand(6 h).  Core keys the cache on the local socket
+  # the request arrived on; nimrod keys it on the requesting peer's network.
+  let cacheKey =
+    if peer.address.endsWith(".onion"): "onion"
+    elif peer.address.endsWith(".i2p"): "i2p"
+    elif ':' in peer.address: "ipv6"
+    else: "ipv4"
+  let nowSec = getTime().toUnix()
+  # Unlike Core's addrman, knownAddresses starts empty on every boot (it is
+  # not loaded from peers.dat), so an entry drawn from a much smaller store
+  # is redrawn once the store has doubled, and an empty reply is never
+  # cached.  Otherwise a getaddr in the first minutes after a restart would
+  # freeze an empty or tiny reply for a day.  Doubling bounds the extra
+  # draws to log2(store size), so reconnecting still cannot scrape it.
+  if cacheKey in pm.getAddrCache:
+    let c = pm.getAddrCache[cacheKey]
+    if c.expiry >= nowSec and total < 2 * c.storeSize:
+      return c.addrs
+  # A uniform random sample, each entry with its stored timestamp, like Core's
+  # GetAddressesUnsafe (addrman.cpp GetAddr_: shuffled draw, stored nTime).
+  # It used to be knownAddresses[0..count) stamped `now`: the same oldest
+  # entries on every request, all looking fresh.  Partial Fisher-Yates.
+  var idx = newSeq[int](total)
+  for i in 0 ..< total: idx[i] = i
   var addrs: seq[TimestampedAddr]
-  for i in 0..<count:
-    addrs.add(TimestampedAddr(
-      timestamp: uint32(epochTime().int),
-      address: pm.knownAddresses[i]))
+  for i in 0 ..< count:
+    let j = nodeRng().rand(i .. total - 1)
+    swap(idx[i], idx[j])
+    let na = pm.knownAddresses[idx[i]]
+    addrs.add(TimestampedAddr(timestamp: na.lastSeen, address: na))
+  if addrs.len > 0:
+    pm.getAddrCache[cacheKey] = GetAddrCacheEntry(addrs: addrs,
+      expiry: nowSec + GetAddrCacheBaseSec +
+              nodeRng().rand(GetAddrCacheJitterSec - 1),
+      storeSize: total)
   addrs
 
 proc handleAddrInternal*(pm: PeerManager, peer: Peer, msg: P2PMessage) =
@@ -2252,11 +2535,22 @@ proc handleAddrInternal*(pm: PeerManager, peer: Peer, msg: P2PMessage) =
     peer.addrTokenTimestamp = nowSec
     # rate_limited = !HasPermission(Addr): NoBan/manual peers are exempt.
     var rateLimited = true
+    var fromBlockRelayOnly = false
     let pkey = peerKey(peer.address, peer.port)
     if pkey in pm.extendedPeers:
       let ext = pm.extendedPeers[pkey]
       if ext.noBan or ext.connType == pctManual:
         rateLimited = false
+      # Core ProcessAddrs ignores addr from a block-relay-only peer
+      # (net_processing.cpp:5630, SetupAddressRelay is false): relaying what
+      # it sends would confirm the hidden link to whoever sent it.
+      if ext.connType == pctBlockRelayOnly:
+        fromBlockRelayOnly = true
+    # 3F FIX: Core net_processing.cpp:5690 relays only from a message of
+    # <= 10 entries; a larger one is a getaddr response and is not relayed.
+    let relayGate = msg.addresses.len <= AddrRelayMaxEntries and
+                    not fromBlockRelayOnly
+    var toRelay: seq[TimestampedAddrV2]
     for i in 0..<count:
       # Apply rate limiting (Core: spend a token per processed addr; drop excess
       # for rate-limited peers).
@@ -2281,19 +2575,19 @@ proc handleAddrInternal*(pm: PeerManager, peer: Peer, msg: P2PMessage) =
           addrNowSec - 5'u32 * 24'u32 * 3600'u32
         else:
           addrWireTs
-      var found = false
-      for ka in pm.knownAddresses:
-        if ka.ip == na.ip and ka.port == na.port:
-          found = true
-          break
-      if not found:
-        pm.knownAddresses.add(na)
-    # Relay to up to 2 random peers (not back to source).
-    # 3F FIX: Core net_processing.cpp:5688 only relays when vAddr.size() <= 10.
-    # A large addr message is a getaddr response — those are not relayed.
-    # Reference: bitcoin-core/src/net_processing.cpp:5688.
-    if msg.addresses.len <= AddrRelayMaxEntries and msg.addresses.len > 0:
-      pm.relayAddresses(peer)
+      # Core AddrMan::AddSingle drops a non-routable address (10/8,
+      # 192.168/16, loopback...), and the addrv2 path below already did.
+      if not isRoutable(na.ip):
+        continue
+      let relayTa = toTimestampedAddrV2(
+        TimestampedAddr(timestamp: na.lastSeen, address: na))
+      if relayGate and isRelayableReceived(relayTa, addrNowSec):
+        toRelay.add(relayTa)
+      # O(1) hashed dedup into the capped store (was a linear scan over an
+      # unbounded seq).
+      discard pm.storeKnownAddress(na)
+    # Relay what was received to up to 2 peers each (not back to source).
+    pm.relayAddresses(peer, toRelay)
   of mkAddrV2:
     # BUG-4 FIX (W117): store all valid addrv2 addresses.  IPv4/IPv6 go into
     # knownAddresses (legacy pool); Tor v3, I2P, and CJDNS go into
@@ -2314,11 +2608,22 @@ proc handleAddrInternal*(pm: PeerManager, peer: Peer, msg: P2PMessage) =
           peer.addrTokenBucket + elapsed * MaxAddrRatePerSecond)
     peer.addrTokenTimestamp = nowSec
     var rateLimited = true
+    var fromBlockRelayOnly = false
     let pkey = peerKey(peer.address, peer.port)
     if pkey in pm.extendedPeers:
       let ext = pm.extendedPeers[pkey]
       if ext.noBan or ext.connType == pctManual:
         rateLimited = false
+      # Core ProcessAddrs ignores addr from a block-relay-only peer
+      # (net_processing.cpp:5630, SetupAddressRelay is false): relaying what
+      # it sends would confirm the hidden link to whoever sent it.
+      if ext.connType == pctBlockRelayOnly:
+        fromBlockRelayOnly = true
+    # 3F FIX: relay only from a message of <= 10 entries (Core :5690).
+    let relayGate = msg.addressesV2.len <= AddrRelayMaxEntries and
+                    not fromBlockRelayOnly
+    let v2RelayNow = uint32(getTime().toUnix())
+    var toRelay: seq[TimestampedAddrV2]
     for i in 0..<count:
       # Spend a token per processed addr; drop excess for rate-limited peers
       # (Core spends before the routability/validity filter).
@@ -2346,45 +2651,26 @@ proc handleAddrInternal*(pm: PeerManager, peer: Peer, msg: P2PMessage) =
           else:
             la.timestamp
         if isRoutable(la.address.ip):
-          var found = false
-          for ka in pm.knownAddresses:
-            if ka.ip == la.address.ip and ka.port == la.address.port:
-              found = true
-              break
-          if not found:
-            pm.knownAddresses.add(la.address)
+          var relayTa = ta
+          relayTa.timestamp = la.address.lastSeen   # the clamped value
+          if relayGate and isRelayableReceived(relayTa, v2RelayNow):
+            toRelay.add(relayTa)
+          discard pm.storeKnownAddress(la.address)
       else:
-        # Tor v3, I2P, or CJDNS — store in v2 pool
-        var found = false
-        for ka in pm.knownAddressesV2:
-          if ka.address.networkId == ta.address.networkId and ka.port == ta.port:
-            # Simple duplicate check by network type + port; deep byte comparison
-            # below avoids false negatives.
-            case ta.address.networkId
-            of netTorV3:
-              if ka.address.torv3 == ta.address.torv3:
-                found = true; break
-            of netI2P:
-              if ka.address.i2p == ta.address.i2p:
-                found = true; break
-            of netCJDNS:
-              if ka.address.cjdns == ta.address.cjdns:
-                found = true; break
-            else: discard
-        if not found:
-          # 3G FIX: clamp the wire timestamp before storing (Tor/I2P/CJDNS path).
-          # Core net_processing.cpp:5678-5680: same clamp applies to addrv2.
-          var taStored = ta
-          let torNowSec = uint32(getTime().toUnix())
-          if taStored.timestamp <= 100_000_000'u32 or
-              taStored.timestamp > torNowSec + 600'u32:
-            taStored.timestamp = torNowSec - 5'u32 * 24'u32 * 3600'u32
-          pm.knownAddressesV2.add(taStored)
-    # 3F FIX: Core net_processing.cpp:5688 only relays when vAddr.size() <= 10.
-    # A large addrv2 message is a getaddr response — those are not relayed.
-    # Reference: bitcoin-core/src/net_processing.cpp:5688.
-    if msg.addressesV2.len <= AddrRelayMaxEntries and msg.addressesV2.len > 0:
-      pm.relayAddresses(peer)
+        # Tor v3, I2P, or CJDNS — store in v2 pool (O(1) hashed dedup on
+        # network id + address bytes + port, capped at MaxKnownAddresses).
+        # 3G FIX: clamp the wire timestamp before storing (Tor/I2P/CJDNS path).
+        # Core net_processing.cpp:5678-5680: same clamp applies to addrv2.
+        var taStored = ta
+        let torNowSec = uint32(getTime().toUnix())
+        if taStored.timestamp <= 100_000_000'u32 or
+            taStored.timestamp > torNowSec + 600'u32:
+          taStored.timestamp = torNowSec - 5'u32 * 24'u32 * 3600'u32
+        if relayGate and isRelayableReceived(taStored, v2RelayNow):
+          toRelay.add(taStored)
+        discard pm.storeKnownAddressV2(taStored)
+    # Relay what was received to up to 2 peers each (not back to source).
+    pm.relayAddresses(peer, toRelay)
   of mkGetAddr:
     let addrs = pm.buildGetAddrResponse(peer)
     if addrs.len > 0:
