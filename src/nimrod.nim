@@ -1179,6 +1179,14 @@ proc limitedGetDataAction(state: NodeState,
   limitedBlockRequestAction(false, state.chainState.bestHeight, h,
     active.isSome and array[32, byte](active.get()) == hash)
 
+proc wireMempoolSequence(state: NodeState) =
+  ## Give the PeerManager the mempool's sequence number, so broadcastTx can
+  ## stamp each peer it announces a tx to (Peer.lastInvSequence) and getdata
+  ## can serve that peer what it was told about (Core FindTxForGetData).
+  let mp = state.mempool
+  state.peerManager.mempoolSequence = proc(): uint64 {.gcsafe, raises: [].} =
+    if mp != nil: mp.getSequence() else: 0'u64
+
 proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
   ## Handle incoming P2P messages
   case msg.kind
@@ -1492,9 +1500,16 @@ proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
               discard state.chainState.enqueueBodyRepair(BlockHash(item.hash))
           notFound.add(item)
       elif item.invType == invTx or item.invType == invWitnessTx:
+        # Core FindTxForGetData (net_processing.cpp:2494): serve only a tx
+        # that was in the mempool before the last tx inv we sent this peer
+        # (info_for_relay).  One added since was never announced to it, so
+        # answering would let any peer probe the pool for unannounced txs
+        # (and clear a locally submitted tx's unbroadcast mark).
         let txid = TxId(item.hash)
-        let entryOpt = if state.mempool != nil: state.mempool.get(txid)
-                      else: none(MempoolEntry)
+        let entryOpt =
+          if state.mempool != nil:
+            state.mempool.infoForRelay(txid, peer.lastInvSeq())
+          else: none(MempoolEntry)
         if entryOpt.isSome:
           var txMsg = newTxMsg(entryOpt.get().tx)
           # Core ProcessGetData: MSG_TX is served TX_NO_WITNESS; only
@@ -1513,9 +1528,12 @@ proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
         # through the mempool's wtxid index (Core serves MSG_WTX by wtxid).
         # A wtxid-relay peer requests txs we announced via invWtx this way;
         # looking it up as a txid would miss for every segwit tx.
+        # Same announced-before gate as the txid branch (FindTxForGetData).
         let wtxid = TxId(item.hash)
-        let entryOpt = if state.mempool != nil: state.mempool.getByWtxid(wtxid)
-                      else: none(MempoolEntry)
+        let entryOpt =
+          if state.mempool != nil:
+            state.mempool.infoForRelayByWtxid(wtxid, peer.lastInvSeq())
+          else: none(MempoolEntry)
         if entryOpt.isSome:
           let txMsg = newTxMsg(entryOpt.get().tx)
           try:
@@ -1732,6 +1750,11 @@ proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
           sent += batch.len
         except CatchableError as e:
           debug "mempool inv send failed", peer = $peer, error = e.msg
+      # Core answers `mempool` inside the trickle round, which ends with
+      # m_last_inv_sequence = GetSequence(): the peer may fetch what it was
+      # just told about.
+      {.gcsafe.}:
+        peer.noteTxInvSent(state.mempool.getSequence())
       debug "served mempool inv to peer", peer = $peer, txCount = sent
 
   of mkPing:
@@ -2932,6 +2955,7 @@ proc startNode*(config: NimrodConfig) {.async.} =
   if config.externalIPs.len > 0 and not config.listenEnabled:
     warn "--externalip has no effect with --nolisten (nothing is advertised)"
   state.peerManager.updateHeight(state.chainState.bestHeight)
+  state.wireMempoolSequence()
   state.peerManager.setMessageCallback(messageCallback(state))
   # NI-6: peers and their transports belong to THIS (main) loop. RPC handlers
   # post their P2P side effects here instead of driving transports from the
