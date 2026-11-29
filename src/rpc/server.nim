@@ -183,6 +183,7 @@ const
   RpcInvalidAddressOrKey* = -5     # Invalid address or key
   RpcTypeError* = -3               # Unexpected type was passed as parameter (Core RPC_TYPE_ERROR)
   RpcWalletError* = -4             # Generic wallet RPC error (Core RPC_WALLET_ERROR)
+  RpcWalletKeypoolRanOut* = -12    # locked wallet past its derived keys (Core RPC_WALLET_KEYPOOL_RAN_OUT)
   RpcWalletUnlockNeeded* = -13     # Encrypted wallet is locked (Core RPC_WALLET_UNLOCK_NEEDED)
   RpcWalletInsufficientFunds* = -6 # send-family cannot fund the request (Core RPC_WALLET_INSUFFICIENT_FUNDS)
   RpcWalletNotFound* = -18         # load/unload of a missing wallet (Core RPC_WALLET_NOT_FOUND)
@@ -5985,10 +5986,10 @@ proc handleGetPeerInfo(rpc: RpcServer): JsonNode =
         "servicesnames": servicesNames,
         "relaytxes": peer.relay,
         # Core v31.99 emits last_inv_sequence + inv_to_send between relaytxes and
-        # lastsend (rpc/net.cpp:242-245). nimrod tracks neither at the manager
-        # layer, so emit 0 — same pattern as addr_processed/addr_rate_limited
-        # (and Core itself for peers without a CNodeStateStats).
-        "last_inv_sequence": 0,
+        # lastsend (rpc/net.cpp:242-245; net_processing.cpp:1817-1827): 0 when
+        # the peer has no TxRelay (block-relay-only), otherwise m_last_inv_sequence.
+        "last_inv_sequence": (if rpc.peerManager.isBlockRelayOnly(peer): 0'i64
+                              else: int64(peer.lastInvSeq())),
         "inv_to_send": 0,
         "lastsend": peer.lastSeen.toUnix(),
         "lastrecv": peer.lastSeen.toUnix(),
@@ -10042,6 +10043,8 @@ proc handleGetNewAddress(rpc: RpcServer, params: JsonNode): JsonNode =
     # address (gap-limit safety). DATA-LOSS FIX wa0fq5wtk.
     rpc.persistTargetWallet()
     %addrStr
+  except WalletKeypoolRanOutError as e:
+    raise newRpcError(RpcWalletKeypoolRanOut, e.msg)
   except WalletError as e:
     # Core ParseOutputType miss -> RPC_INVALID_ADDRESS_OR_KEY (-5)
     # "Unknown address type '%s'" (wallet/rpc/addresses.cpp:57).
@@ -10344,6 +10347,8 @@ proc handleGetRawChangeAddress(rpc: RpcServer, params: JsonNode): JsonNode =
     # Persist the internal keypool advance (gap-limit safety). DATA-LOSS FIX.
     rpc.persistTargetWallet()
     %addrStr
+  except WalletKeypoolRanOutError as e:
+    raise newRpcError(RpcWalletKeypoolRanOut, e.msg)
   except WalletError as e:
     raise newRpcError(RpcMiscError, e.msg)
 
