@@ -142,6 +142,13 @@ type
     feeFilterRate*: uint64
     sendHeaders*: bool
     wtxidRelay*: bool
+    lastInvSequence: Atomic[uint64]  # Core TxRelay::m_last_inv_sequence (starts at 1):
+                                     # mempool sequence at the last tx inv sent to this
+                                     # peer.  getdata serves only txs that entered the
+                                     # pool before it (Core FindTxForGetData).
+    nextInvSendTime*: chronos.Moment # Core TxRelay::m_next_inv_send_time: when this
+                                     # peer's next trickle round is due (default 0 =
+                                     # due at once, as in Core).
     wantsAddrV2*: bool           # Peer signaled ADDRv2 support (BIP155)
     sendsPackages*: bool         # Peer sent BIP-331 sendpackages
     pkgRelayVersion*: uint32     # BIP-331 protocol version (0 if not negotiated)
@@ -169,8 +176,13 @@ type
     #    INBOUND addr messages.  Refilled at MAX_ADDR_RATE_PER_SECOND (0.1/s),
     #    capped at MAX_ADDR_PROCESSING_TOKEN_BUCKET (1000); each processed addr
     #    spends one token, excess is dropped (Core m_addr_token_bucket;
-    #    net_processing.cpp:5646-5670).
+    #    net_processing.cpp:5646-5670).  Starts at 1.0, like Core.
+    #  - getaddrSent: true once we have sent this peer a getaddr on this
+    #    connection and added MAX_ADDR_TO_SEND tokens for its reply (Core sends
+    #    getaddr once per connection, net_processing.cpp:3762-3767; nimrod
+    #    re-sends periodically, but the top-up is applied only the first time).
     getaddrRecvd*: bool
+    getaddrSent*: bool
     # Self-address advertisement (Core CNode::addrLocal /
     # Peer::m_next_local_addr_send):
     #  - addrLocal: the addr_recv field of the peer's VERSION = the address the
@@ -293,7 +305,7 @@ macro peerDefectBoundary*(prc: untyped): untyped =
 proc newPeer*(address: string, port: uint16, params: ConsensusParams,
               direction: PeerDirection = pdOutbound): Peer =
   let now = chronos.Moment.now()
-  Peer(
+  result = Peer(
     address: address,
     port: port,
     state: psDisconnected,
@@ -305,17 +317,17 @@ proc newPeer*(address: string, port: uint16, params: ConsensusParams,
     closing: false,
     misbehaviorScore: 0,
     shouldDisconnect: false,
-    # Anti-DoS addr-relay state.  NOTE: Core actually inits m_addr_token_bucket
-    # = 1.0 (net_processing.cpp:380) and tops it up by MAX_ADDR_TO_SEND=1000 only
-    # when WE send a getaddr (net_processing.cpp:3767, once per connection).
-    # nimrod sends getaddr periodically to all ready peers (requestAddresses)
-    # rather than once-per-connection, so it uses a permissive full bucket here;
-    # after the first 1000 processed addrs the 0.1/s refill governs exactly as
-    # Core.  TODO(anti-eclipse): adopt the once-per-connection getaddr + 1.0 init
-    # + 1000 top-up to also rate-limit the first unsolicited addr burst.
+    # Anti-DoS addr-relay state.  Core inits m_addr_token_bucket = 1.0
+    # (net_processing.cpp:380) and adds MAX_ADDR_TO_SEND=1000 only when WE send
+    # the peer a getaddr (net_processing.cpp:3767, once per connection; here
+    # PeerManager.noteGetAddrSent).  A full bucket at connect time let a host
+    # push 1000 unsolicited addrs per connection, then reconnect and repeat.
     getaddrRecvd: false,
-    addrTokenBucket: 1000.0,
-    addrTokenTimestamp: 0,
+    getaddrSent: false,
+    addrTokenBucket: 1.0,
+    # Core m_addr_token_timestamp{NodeClock::now()} (net_processing.cpp:382):
+    # the refill clock starts at connect time, not at the first addr message.
+    addrTokenTimestamp: stdtimes.getTime().toUnix(),
     # Handshake state
     handshakeComplete: false,
     versionReceived: false,
@@ -346,6 +358,7 @@ proc newPeer*(address: string, port: uint16, params: ConsensusParams,
     # Overwritten by connect / inbound accept once the socket is up.
     connectedAt: stdtimes.getTime()
   )
+  result.lastInvSequence.store(1'u64, moRelease)
 
 proc versionTimeOffset*(peerTimestamp: int64): int64 =
   ## Peer clock offset from a VERSION message: peerTimestamp - our time.
@@ -829,6 +842,21 @@ proc servesFullHistory*(): bool =
 # Core net_processing.cpp NODE_NETWORK_LIMITED_MIN_BLOCKS: the recent window a
 # limited-only node promises to serve.
 const NodeNetworkLimitedMinBlocks* = 288'i32
+
+proc lastInvSeq*(peer: Peer): uint64 {.inline.} =
+  ## Read the peer's last tx-inv sequence (Core TxRelay::m_last_inv_sequence).
+  peer.lastInvSequence.load(moAcquire)
+
+proc noteTxInvSent*(peer: Peer, mempoolSequence: uint64) =
+  ## Core SendMessages (net_processing.cpp:6085-6087): after a tx inv round,
+  ## m_last_inv_sequence = mempool.GetSequence(), so every tx that was in the
+  ## pool at that point may now be fetched by this peer.  Monotonic atomic max
+  ## so concurrent readers/writers never move it backwards.
+  var cur = peer.lastInvSequence.load(moAcquire)
+  while mempoolSequence > cur:
+    if peer.lastInvSequence.compareExchange(cur, mempoolSequence,
+                                            moAcquireRelease, moAcquire):
+      break
 
 proc shouldDisconnectForLimitedBlockRequest*(servesFull: bool, tipHeight,
                                              blockHeight: int32): bool =
