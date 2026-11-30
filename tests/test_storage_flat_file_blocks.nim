@@ -16,6 +16,10 @@
 ##      leaves zero connected-without-body holes.
 ##   7. `flushStateForShutdown` right after IBD clears clean `cs.utxoCache` entries
 ##      without building a second full-cache `WriteBatch` (`writeSynced` runs once).
+##   8. `ChainDb.applyBlock` (and offline-replay `SyncManager.applyBlock` when
+##      `chainState == nil`) retries once and calls `abortNode` without committing
+##      the tip, UTXO batch, or `bsValidated` index entry—and without clearing
+##      staged `BlockFileManager` entries as committed—when `storeBlock` fails.
 ##
 ## Command:
 ##   nim c -r tests/test_storage_flat_file_blocks.nim
@@ -26,9 +30,12 @@ import ../src/consensus/params
 import ../src/crypto/hashing
 import ../src/mempool/mempool
 import ../src/mining/fees
+import ../src/network/peermanager
+import ../src/network/sync as netsync
 import ../src/primitives/[serialize, types]
 import ../src/rpc/server
 import ../src/storage/[blockstore, chainstate, db, pruner]
+import ../src/util/fatal
 
 proc rocksdb_writebatch_data_ffi(b: RocksDbWriteBatchPtr, sz: ptr csize_t): cstring
   {.importc: "rocksdb_writebatch_data", dynlib: LibRocksDb.}
@@ -581,3 +588,118 @@ suite "flat-file block storage, byte-bounded IBD checkpoints, and clean IBD shut
       check cs2.bestHeight == 25
       let info = cs2.computeUtxoSetInfo(cshtHashSerialized)
       check info.txOuts == 500'u64
+
+  test "ChainDb.applyBlock aborts without advancing tip or clearing staged entries when storeBlock fails":
+    resetFatalForTest()
+    defer: resetFatalForTest()
+
+    let dir = freshDir("apply_block_fail")
+    let dirOff = freshDir("sync_offline_apply_fail")
+    let dirPm = freshDir("sync_offline_pm")
+    defer:
+      cleanDir(dir)
+      cleanDir(dirOff)
+      cleanDir(dirPm)
+
+    # 1. Direct ChainDb.applyBlock path
+    let genesis = makeBlock(BlockHash(default(array[32, byte])), 0, witnessPayloadBytes = 256)
+    let genesisHash = hashOf(genesis)
+    let blk1 = makeBlock(genesisHash, 1, numOutputs = 2, witnessPayloadBytes = 512)
+    let h1 = hashOf(blk1)
+
+    block:
+      var cdb = openChainDb(dir)
+      defer: cdb.close()
+
+      cdb.applyBlock(genesis, 0)
+      check cdb.bestHeight == 0
+      check cdb.bestBlockHash == genesisHash
+
+      # Stage an uncommitted BlockIndexEntry so a bogus clearStagedAfterCommit is caught.
+      let pendingBatch = cdb.db.newWriteBatch()
+      defer: pendingBatch.destroy()
+      let stagedBlk = makeBlock(genesisHash, 99, witnessPayloadBytes = 128, nonce = 77777'u32, salt = 55)
+      let stagedHash = hashOf(stagedBlk)
+      when compiles(cdb.blockMgr):
+        let stagedPos = storeBlock(cdb.blockMgr, stagedBlk, 99, pendingBatch)
+        check stagedPos.isSome
+        check getBlockIndex(cdb.blockMgr, stagedHash).isSome
+        cdb.blockMgr.maxBlockfileSize = 64
+
+      # Replace the next target flat file (blk00001.dat) with a directory so open() fails
+      # deterministically (EISDIR) on both attempt 1 and retry attempt 2 regardless of uid.
+      createDir(dir / "blocks" / "blk00001.dat")
+
+      cdb.applyBlock(blk1, 1)
+
+      check isFatal()
+      check cdb.bestHeight == 0
+      check cdb.bestBlockHash == genesisHash
+      check cdb.getBlockIndex(h1).isNone
+      check cdb.getBlockHashByHeight(1).isNone
+      check cdb.getUtxo(OutPoint(txid: blk1.txs[0].txid(), vout: 0)).isNone
+      when compiles(cdb.blockMgr):
+        check getBlockIndex(cdb.blockMgr, stagedHash).isSome
+
+      # Even after clearing the filesystem obstruction, a latched node must not advance.
+      removeDir(dir / "blocks" / "blk00001.dat")
+      cdb.applyBlock(blk1, 1)
+      check cdb.bestHeight == 0
+      check cdb.bestBlockHash == genesisHash
+
+    block:
+      var cdb2 = openChainDb(dir)
+      defer: cdb2.close()
+      check cdb2.bestHeight == 0
+      check cdb2.bestBlockHash == genesisHash
+      check cdb2.getBlockIndex(h1).isNone
+
+    # 2. Offline-replay SyncManager.applyBlock path (chainState == nil)
+    resetFatalForTest()
+    block:
+      let params = regtestParams()
+      var cdbOff = openChainDb(dirOff)
+      defer: cdbOff.close()
+      createDir(dirPm)
+      let pm = newPeerManager(params, 8, 2, 117, dirPm)
+      let sm = netsync.newSyncManager(pm, cdbOff, params, chainState = nil)
+
+      let regGen = buildGenesisBlock(params)
+      cdbOff.applyBlock(regGen, 0)
+      sm.chainTip = params.genesisBlockHash
+      sm.chainTipHeight = 0
+      check cdbOff.bestHeight == 0
+
+      let cb1 = Transaction(
+        version: 2,
+        inputs: @[TxIn(
+          prevOut: OutPoint(txid: TxId(default(array[32, byte])), vout: 0xFFFFFFFF'u32),
+          scriptSig: @[byte(0x51), byte(0x00), byte(0x01)],
+          sequence: 0xFFFFFFFF'u32)],
+        outputs: @[TxOut(value: Satoshi(5_000_000_000'i64), scriptPubKey: @[byte(0x51)])],
+        witnesses: @[],
+        lockTime: 0)
+      var hdr1 = BlockHeader(
+        version: 0x20000000'i32,
+        prevBlock: params.genesisBlockHash,
+        merkleRoot: merkleRoot(@[array[32, byte](cb1.txid())]),
+        timestamp: regGen.header.timestamp + 600,
+        bits: 0x207fffff'u32,
+        nonce: 0)
+      while not netsync.validateHeaderPoW(hdr1):
+        inc hdr1.nonce
+      let regBlk1 = Block(header: hdr1, txs: @[cb1])
+      let regH1 = hashOf(regBlk1)
+
+      when compiles(cdbOff.blockMgr):
+        cdbOff.blockMgr.maxBlockfileSize = 64
+      createDir(dirOff / "blocks" / "blk00001.dat")
+
+      check not netsync.applyBlock(sm, regBlk1, 1)
+      check isFatal()
+      check sm.lastApplyError.startsWith(fatalErrorToken)
+      check sm.chainTipHeight == 0
+      check sm.chainTip == params.genesisBlockHash
+      check cdbOff.bestHeight == 0
+      check cdbOff.bestBlockHash == params.genesisBlockHash
+      check cdbOff.getBlockIndex(regH1).isNone
