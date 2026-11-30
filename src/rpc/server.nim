@@ -325,11 +325,18 @@ proc waitForSnapshotWalks*(rpc: RpcServer, timeoutMs: int): bool =
     waited += 10
   true
 
+proc cAtomicLoadBool(p: ptr bool, memorder: cint): bool {.importc: "__atomic_load_n", nodecl.}
+proc cAtomicStoreBool(p: ptr bool, val: bool, memorder: cint) {.importc: "__atomic_store_n", nodecl.}
+
+proc setBlockSubmissionPaused(rpc: RpcServer, paused: bool) {.inline.} =
+  if rpc != nil:
+    cAtomicStoreBool(addr rpc.blockSubmissionPaused, paused, 3) # __ATOMIC_RELEASE
+
 proc isBlockSubmissionPaused*(rpc: RpcServer): bool =
   ## Whether inbound block acceptance is currently gated by an active
   ## `dumptxoutset rollback`. Mirrors Bitcoin Core's NetworkDisable check
   ## in rpc/blockchain.cpp::dumptxoutset.
-  rpc != nil and rpc.blockSubmissionPaused
+  rpc != nil and cAtomicLoadBool(addr rpc.blockSubmissionPaused, 2) # __ATOMIC_ACQUIRE
 
 proc registerRegtestAssumeutxo*(rpc: RpcServer, data: AssumeutxoData) =
   ## Register a runtime assumeUTXO whitelist entry. REGTEST ONLY — mirrors
@@ -2719,7 +2726,7 @@ proc scanBlockIntoWallets(rpc: RpcServer, blk: Block, height: int32,
 
 # invalidateblock and reconsiderblock both end in ActivateBestChain (defined
 # after handleSubmitBlock, whose side-branch helpers it shares).
-proc activateBestChain(rpc: RpcServer)
+proc activateBestChain*(rpc: RpcServer)
 proc markConnectFailure(rpc: RpcServer, failed: BlockHash, failedBlk: Block,
                         token: string): bool
 
@@ -6760,6 +6767,11 @@ proc handleSubmitBlock(rpc: RpcServer, params: JsonNode): JsonNode =
     # Check prevhash connects to a known block
     # Reference: Bitcoin Core AcceptBlockHeader -> check prev block exists
     var cs = rpc.chainState
+    lockChainScope(cs)
+    if isFatal():
+      raiseFatalVerifyError()
+    if rpc.isBlockSubmissionPaused():
+      return %"rejected: block submission paused (dumptxoutset rollback in progress)"
     let prevHash = blk.header.prevBlock
 
     # Core AcceptBlockHeader / AcceptBlock on a block the index already knows
@@ -7031,7 +7043,7 @@ proc markConnectFailure(rpc: RpcServer, failed: BlockHash, failedBlk: Block,
        hash = $failed, height = idx.height, reason = token
   true
 
-proc activateBestChain(rpc: RpcServer) =
+proc activateBestChain*(rpc: RpcServer) =
   ## Core ActivateBestChain as the invalidateblock and reconsiderblock RPCs
   ## run it (rpc/blockchain.cpp InvalidateBlock / ReconsiderBlock). Moves to
   ## the best candidate (consensus/chain.nim bestChainCandidate: most work,
@@ -7049,10 +7061,16 @@ proc activateBestChain(rpc: RpcServer) =
   if isFatal() or rpc.isBlockSubmissionPaused():
     return
   var cs = rpc.chainState
+  if cs == nil:
+    return
   lockChainScope(cs)  # cs_main: storage/chain_lock.nim
+  if isFatal() or rpc.isBlockSubmissionPaused():
+    return
   let hooks = rpc.sideBranchHooks()
   let none32 = BlockHash(default(array[32, byte]))
   while true:
+    if isFatal() or rpc.isBlockSubmissionPaused():
+      return
     let candOpt = cs.bestChainCandidate()
     if candOpt.isNone:
       return
@@ -8720,14 +8738,15 @@ proc handleDumpTxOutSet*(rpc: RpcServer, params: JsonNode): JsonNode =
     if params.len >= 3 and params[2].kind == JObject: params[2]
     else: newJObject()
 
-  # NetworkDisable stays set across the unlocked write (Core's guard around
-  # TemporaryRollback). `defer` is procedure-scoped, so it also covers a raise
-  # from the first lock section.
+  # NetworkDisable stays set across TemporaryRollback (Core's RAII guard in
+  # rpc/blockchain.cpp::dumptxoutset). `defer` is procedure-scoped, so it also
+  # covers any raise before the rollback critical section cleans up.
   var networkPauseActive = false
   defer:
     if networkPauseActive:
       withChainLock(rpc.chainState):
-        rpc.blockSubmissionPaused = false
+        rpc.setBlockSubmissionPaused(false)
+        networkPauseActive = false
 
   proc reapplyAll(rpc: RpcServer,
                   ordered: seq[(BlockHash, int32, Block)]): bool =
@@ -8742,10 +8761,11 @@ proc handleDumpTxOutSet*(rpc: RpcServer, params: JsonNode): JsonNode =
 
   var disconnectOrder: seq[(BlockHash, int32, Block)] = @[]
   var view: DbSnapshotView
-  var started = false
+  var unlockedWalkStarted = false
   var baseHash: BlockHash
   var baseHeight: int32
   var originalTipHeight: int32
+  var nchaintx: uint64
   var dumpRes: tuple[coinsWritten: uint64, baseHash: BlockHash,
                      baseHeight: int32, txoutsetHash: array[32, byte]]
   var dumpErr = ""
@@ -8755,6 +8775,8 @@ proc handleDumpTxOutSet*(rpc: RpcServer, params: JsonNode): JsonNode =
     withChainLock(rpc.chainState):
       if rpc.stopping.load(moAcquire):
         raise newRpcError(RpcClientNotConnected, "Shutting down")
+      if isFatal():
+        raiseFatalVerifyError()
       originalTipHeight = rpc.chainState.bestHeight
       var targetHeight: int32 = originalTipHeight
 
@@ -8792,15 +8814,19 @@ proc handleDumpTxOutSet*(rpc: RpcServer, params: JsonNode): JsonNode =
             " not available (pruned data). Use a height after " &
             $(firstAvailable - 1) & ".")
 
-      # Count the walk before releasing the lock so shutdown cannot close the
-      # DB between this section and the scan.
-      rpc.beginSnapshotWalk()
-      started = true
-      networkPauseActive = targetHeight < originalTipHeight
-      if networkPauseActive:
-        rpc.blockSubmissionPaused = true
-
       if targetHeight < originalTipHeight:
+        # Flush and exit any active IBD batch BEFORE collecting disconnectOrder
+        # or calling disconnectBlock so openConsistentSnapshot never replays
+        # unflushed IBD coin mutations onto the rewound chainstate and WAL is
+        # enabled for rollback/reapply writes.
+        if rpc.chainState.ibdMode:
+          rpc.chainState.stopIBD()
+          if isFatal():
+            raiseFatalVerifyError()
+
+        networkPauseActive = true
+        rpc.setBlockSubmissionPaused(true)
+
         var h = originalTipHeight
         while h > targetHeight:
           let hashOpt = rpc.chainState.db.getBlockHashByHeight(h)
@@ -8815,48 +8841,77 @@ proc handleDumpTxOutSet*(rpc: RpcServer, params: JsonNode): JsonNode =
           disconnectOrder.add((hashOpt.get(), h, blkOpt.get()))
           dec h
 
-      var disconnectedCount = 0
-      for i in 0 ..< disconnectOrder.len:
-        let (_, h, blk) = disconnectOrder[i]
-        let dr = rpc.chainState.disconnectBlock(blk)
-        if not dr.isOk:
-          let already = disconnectOrder[0 ..< disconnectedCount]
-          discard reapplyAll(rpc, already)
+        var disconnectedCount = 0
+        for i in 0 ..< disconnectOrder.len:
+          let (_, h, blk) = disconnectOrder[i]
+          let dr = rpc.chainState.disconnectBlock(blk)
+          if not dr.isOk:
+            let already = disconnectOrder[0 ..< disconnectedCount]
+            discard reapplyAll(rpc, already)
+            raise newRpcError(RpcMiscError,
+              "rollback disconnect failed at height " & $h & ": " & dr.error)
+          inc disconnectedCount
+
+        if rpc.chainState.bestHeight != targetHeight:
+          discard reapplyAll(rpc, disconnectOrder)
           raise newRpcError(RpcMiscError,
-            "rollback disconnect failed at height " & $h & ": " & dr.error)
-        inc disconnectedCount
+            "Could not roll back to requested height: ended at " &
+            $rpc.chainState.bestHeight & ", wanted " & $targetHeight)
 
-      if rpc.chainState.bestHeight != targetHeight:
-        discard reapplyAll(rpc, disconnectOrder)
-        raise newRpcError(RpcMiscError,
-          "Could not roll back to requested height: ended at " &
-          $rpc.chainState.bestHeight & ", wanted " & $targetHeight)
+        # Keep ChainLock held across the entire rollback -> snapshot write ->
+        # reapplyAll critical section (matching Bitcoin Core's LOCK(cs_main) +
+        # NetworkDisable + TemporaryRollback) so P2P sync and chain-management
+        # RPCs cannot observe or advance the rewound chainstate mid-dump.
+        var rollbackViewOpen = false
+        try:
+          view = rpc.chainState.openConsistentSnapshot()
+          rollbackViewOpen = true
+          let tip = snapshotTip(view, rpc.chainState.bestHeight,
+                                rpc.chainState.bestBlockHash)
+          baseHash = tip.hash
+          baseHeight = tip.height
+          nchaintx = rpc.dumpBaseChainTxCount(baseHeight, baseHash)
+          try:
+            dumpRes = writeUtxoSnapshot(view, path, rpc.chainState.params,
+                                        baseHash, baseHeight)
+          except UtxoWalkInterrupted:
+            shuttingDown = true
+          except SnapshotError as e:
+            dumpErr = "snapshot write failed: " & e.msg
+          except IOError as e:
+            dumpErr = "snapshot I/O error: " & e.msg
+        finally:
+          if rollbackViewOpen:
+            closeSnapshotView(view)
+          reapplyOk = reapplyAll(rpc, disconnectOrder)
+          rpc.setBlockSubmissionPaused(false)
+          networkPauseActive = false
+      else:
+        # `latest` (disconnectOrder.len == 0): count the walk before releasing
+        # the lock so shutdown cannot close the DB between here and the scan.
+        rpc.beginSnapshotWalk()
+        unlockedWalkStarted = true
+        view = rpc.chainState.openConsistentSnapshot()
+        let tip = snapshotTip(view, rpc.chainState.bestHeight,
+                              rpc.chainState.bestBlockHash)
+        baseHash = tip.hash
+        baseHeight = tip.height
+        nchaintx = rpc.dumpBaseChainTxCount(baseHeight, baseHash)
 
-      view = rpc.chainState.openConsistentSnapshot()
-      let tip = snapshotTip(view, rpc.chainState.bestHeight,
-                            rpc.chainState.bestBlockHash)
-      baseHash = tip.hash
-      baseHeight = tip.height
-
-    # Lock released. The snapshot is the pre-release tip; connects that land
-    # now are not part of the dump.
-    try:
-      dumpRes = writeUtxoSnapshot(view, path, rpc.chainState.params,
-                                  baseHash, baseHeight)
-    except UtxoWalkInterrupted:
-      shuttingDown = true
-    except SnapshotError as e:
-      dumpErr = "snapshot write failed: " & e.msg
-    except IOError as e:
-      dumpErr = "snapshot I/O error: " & e.msg
-
-    withChainLock(rpc.chainState):
-      reapplyOk = reapplyAll(rpc, disconnectOrder)
-      if networkPauseActive:
-        rpc.blockSubmissionPaused = false
-        networkPauseActive = false
+    if unlockedWalkStarted:
+      # Lock released (`latest` only). The snapshot is the pre-release tip;
+      # connects that land now are not part of the dump.
+      try:
+        dumpRes = writeUtxoSnapshot(view, path, rpc.chainState.params,
+                                    baseHash, baseHeight)
+      except UtxoWalkInterrupted:
+        shuttingDown = true
+      except SnapshotError as e:
+        dumpErr = "snapshot write failed: " & e.msg
+      except IOError as e:
+        dumpErr = "snapshot I/O error: " & e.msg
   finally:
-    if started:
+    if unlockedWalkStarted:
       closeSnapshotView(view)
       rpc.endSnapshotWalk()
 
@@ -8869,12 +8924,6 @@ proc handleDumpTxOutSet*(rpc: RpcServer, params: JsonNode): JsonNode =
       "snapshot written to " & path &
       " but failed to re-apply rolled-back blocks; chainstate at height " &
       $rpc.chainState.bestHeight & " (was " & $originalTipHeight & ")")
-
-  # nchaintx is the base block's chain-tx count (O(height)). It stays under
-  # the lock; it is not the UTXO walk.
-  var nchaintx: uint64
-  withChainLock(rpc.chainState):
-    nchaintx = rpc.dumpBaseChainTxCount(baseHeight, baseHash)
 
   result = %*{
     "coins_written": dumpRes.coinsWritten,
