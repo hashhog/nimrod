@@ -1571,6 +1571,9 @@ proc recoverFromSnapshotCrash*(cdb: ChainDb): bool =
 
 const
   DefaultMaxCacheSize* = 50000
+  ## Minimum --dbcache budget (4 MiB — Bitcoin Core MIN_DB_CACHE, node/caches.h:16)
+  MinDbCacheMiB* = 4
+  MinDbCacheBytes* = MinDbCacheMiB * 1024 * 1024
   ## Maximum memory budget for UTXO cache (2 GiB — increased for faster IBD)
   MaxCacheBytes* = 2_147_483_648
   ## Eviction target: evict down to half the max (~225 MiB)
@@ -2331,9 +2334,9 @@ proc startIBD*(cs: var ChainState) =
   cs.ibdBatchBlocks = 0
   cs.ibdDeletedUtxos = initTable[string, bool]()
   # Increase cache size during IBD to reduce DB lookups. Reads the
-  # per-instance target (default IbdMaxCacheEntries = 200_000, possibly
-  # raised by setDbCache via --dbcache) so every startIBD call site —
-  # block-import, P2P SyncManager, RPC — inherits the operator override
+  # per-instance target (default IbdMaxCacheEntries = 200_000, scaled up or
+  # down to MinDbCacheMiB by setDbCache via --dbcache) so every startIBD call
+  # site — block-import, P2P SyncManager, RPC — inherits the operator override
   # without each path needing to thread `config`.
   cs.maxCacheSize = cs.ibdMaxCacheSize
   # Disable WAL for faster writes (data is durable via periodic batch flushes)
@@ -2341,13 +2344,15 @@ proc startIBD*(cs: var ChainState) =
 
 proc evictCleanEntries*(cs: var ChainState) =
   ## Evict clean (already flushed) entries from the UTXO cache when memory
-  ## exceeds MaxCacheBytes. Evicts down to EvictTargetBytes.
+  ## exceeds cs.maxCacheBytes. Evicts down to half cs.maxCacheBytes.
   ## During IBD the cache grows unbounded because flushIBDBatch writes entries
   ## to RocksDB but never removes them from memory. This bounds RSS.
   lockChainScope(cs)  # cs_main: see storage/chain_lock.nim
   let cacheBytes = cs.cacheSize * EstimatedEntryBytes
-  # Per-instance ceiling (default MaxCacheBytes = 2 GiB; raised by --dbcache
-  # via setDbCache). Evict target is half the ceiling, matching the original
+  # Per-instance ceiling (default MaxCacheBytes = 2 GiB; scaled up or down to
+  # MinDbCacheBytes by --dbcache via setDbCache). Evict target is half the
+  # ceiling, matching the original EvictTargetBytes = MaxCacheBytes div 2
+  # relationship.
   # EvictTargetBytes = MaxCacheBytes div 2 relationship.
   let evictTargetBytes = cs.maxCacheBytes div 2
   if cacheBytes <= cs.maxCacheBytes:
@@ -2439,7 +2444,7 @@ proc flushIBDBatch*(cs: var ChainState) =
     # times across a 238k-block replay, forcing cold DB re-reads of the very
     # outputs the next batches immediately reference — byte-bound it: keep hot
     # entries resident and only evict down to target when we exceed the
-    # MaxCacheBytes ceiling (raised by --dbcache via setDbCache). This mirrors
+    # cs.maxCacheBytes ceiling (configured by --dbcache via setDbCache). This mirrors
     # Bitcoin Core's CCoinsViewCache, which never discards hot entries on a
     # periodic flush (see CCoinsViewCache::Flush / Sync in coins.cpp — it clears
     # only when actually syncing the whole view, and normal operation trims by
@@ -2512,7 +2517,7 @@ proc stopIBD*(cs: var ChainState) =
     cs.ibdBatch.destroy()
     cs.ibdBatch = nil
   cs.ibdMode = false
-  cs.maxCacheSize = DefaultMaxCacheSize
+  cs.maxCacheSize = min(DefaultMaxCacheSize, cs.ibdMaxCacheSize)
   # Re-enable WAL for normal operation
   cs.db.db.enableWAL()
 
@@ -2571,24 +2576,25 @@ proc setDbCache*(cs: var ChainState, dbcacheMiB: int) =
   ## IBD entry-count target (IbdMaxCacheEntries = 200_000) at their compiled
   ## defaults — behavior byte-for-byte unchanged.
   ##
-  ## When set, it raises BOTH bounds together from one byte budget:
-  ##   - maxCacheBytes  = dbcacheMiB * 1 MiB (the evictCleanEntries ceiling)
-  ##   - ibdMaxCacheSize = budget / EstimatedEntryBytes (the startIBD flush
-  ##     target), so the IBD entry count scales with the byte budget rather
-  ##     than staying pinned at 200_000.
-  ## Both are floored at their defaults so --dbcache can only ever raise the
-  ## cache, never shrink it below the proven-good baseline.
+  ## When set (`dbcacheMiB > 0`), it clamps down to Core's MIN_DB_CACHE floor
+  ## (`MinDbCacheMiB = 4` MiB, `bitcoin-core/src/node/caches.h:16`) and sizes
+  ## BOTH bounds from that byte budget (raising or lowering from the default):
+  ##   - maxCacheBytes  = clampedMiB * 1 MiB (the evictCleanEntries ceiling)
+  ##   - ibdMaxCacheSize = budgetBytes / EstimatedEntryBytes (the startIBD
+  ##     entry target)
   lockChainScope(cs)  # cs_main: see storage/chain_lock.nim
   if dbcacheMiB <= 0:
     return
-  let budgetBytes = dbcacheMiB * 1024 * 1024
-  cs.maxCacheBytes = max(budgetBytes, MaxCacheBytes)
-  let derivedEntries = budgetBytes div EstimatedEntryBytes
-  cs.ibdMaxCacheSize = max(derivedEntries, IbdMaxCacheEntries)
-  # If we are already in IBD when the override lands, apply the new target
-  # immediately (startIBD already ran and set maxCacheSize from the old value).
+  let clampedMiB = max(dbcacheMiB, MinDbCacheMiB)
+  let budgetBytes = clampedMiB * 1024 * 1024
+  cs.maxCacheBytes = budgetBytes
+  cs.ibdMaxCacheSize = budgetBytes div EstimatedEntryBytes
+  # Apply the new entry target immediately: in IBD use ibdMaxCacheSize; in
+  # steady-state keep DefaultMaxCacheSize unless the override is smaller.
   if cs.ibdMode:
     cs.maxCacheSize = cs.ibdMaxCacheSize
+  else:
+    cs.maxCacheSize = min(DefaultMaxCacheSize, cs.ibdMaxCacheSize)
 
 proc scrubUnspendable*(cs: var ChainState):
     tuple[removed: uint64, bytesFreed: uint64] =

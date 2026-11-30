@@ -227,6 +227,7 @@ const IncludedTests = [
   "test_parallel_verify_ibd",
   "test_peer",
   "test_perf",
+  "test_perf_fix2_dbcache_lower",
   "test_ping_timeout",
   "test_pre_handshake",
   "test_preciousblock_height_slot",

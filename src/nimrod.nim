@@ -67,8 +67,9 @@ type
     maxMempoolMb*: int    ## --maxmempool=<MB>: mempool memory budget in megabytes
                           ## (Core -maxmempool, default 300).
     dbcacheMiB*: int      ## --dbcache=<MiB>: UTXO cache budget in MiB (Core units).
-                          ## 0 = use compiled defaults (2 GiB byte ceiling +
-                          ## 200_000 IBD entry target). PERF-ONLY / consensus-neutral.
+                          ## 0 = flag omitted (use compiled defaults: 2 GiB byte ceiling
+                          ## + 200_000 IBD entry target); explicit values clamp at 4 MiB.
+                          ## PERF-ONLY / consensus-neutral.
     # ---- Operational flags (Bitcoin Core parity) ----
     daemon*: bool         ## --daemon: detach via fork+setsid; suppresses console.
     pidFile*: string      ## --pid=<path>: PID file (default <datadir>/nimrod.pid)
@@ -438,14 +439,15 @@ proc loadConfigFile*(config: var NimrodConfig) =
     of "dbcache":
       try:
         let v = parseInt(value)
-        if v >= 0 and v <= 1048576:
-          config.dbcacheMiB = v
+        if v <= 1048576:
+          let clamped = max(v, MinDbCacheMiB)
+          config.dbcacheMiB = clamped
           # Also size the RocksDB cfUtxo block cache. Without this, --dbcache
           # reached ONLY ChainState's in-memory CoinsViewCache and the RocksDB
           # block cache stayed pinned at the 512 MiB compile-time const — the
           # flag was dead for the storage engine. Quarter of the budget to the
           # block cache, the rest stays with the coins cache.
-          if v > 0: utxoCacheOverrideMiB = max(v div 4, 256)
+          utxoCacheOverrideMiB = max(clamped div 4, 256)
       except ValueError: discard
     of "daemon":
       config.daemon = value.toLowerAscii() in ["1", "true", "yes"]
@@ -598,9 +600,9 @@ Options:
                          is trimmed to this against Core's DynamicMemoryUsage model.
   --fallbackfee=BTC/kvB  Fee rate wallet spends use when fee estimation has no data
                          (default: 0 = disabled; such spends then fail like Core's)
-  --dbcache=N            UTXO cache budget in MiB, Bitcoin Core units (default: 0 =
-                         compiled default ~2 GiB ceiling + 200000 IBD entry target;
-                         only raises the cache, never shrinks below the default)
+  --dbcache=N            UTXO cache budget in MiB, Bitcoin Core units (minimum
+                         4 MiB; values below 4 clamp to 4 MiB; default when
+                         omitted: ~2 GiB ceiling + 200000 IBD entry target)
 
 Operational:
   --daemon               Detach via fork+setsid (Bitcoin Core -daemon)
@@ -694,6 +696,7 @@ proc rewriteCoreParFlags(args: seq[string]): seq[string] =
 proc parseArgs*(cmdline: seq[string]): tuple[cmd: Command, config: NimrodConfig, args: seq[string]] =
   ## Parse command line arguments
   ## Returns: command, config, and additional args
+  utxoCacheOverrideMiB = 0
   result.config = defaultConfig()
   result.cmd = cmdStart  # Default command
   result.args = @[]
@@ -829,13 +832,14 @@ proc parseArgs*(cmdline: seq[string]): tuple[cmd: Command, config: NimrodConfig,
       of "dbcache":
         try:
           let v = parseInt(p.val)
-          if v < 0 or v > 1048576:
-            echo "dbcache must be 0-1048576 MiB (0 = compiled default ~2 GiB)"
+          if v > 1048576:
+            echo "dbcache must be at most 1048576 MiB"
             quit(1)
-          result.config.dbcacheMiB = v
+          let clamped = max(v, MinDbCacheMiB)
+          result.config.dbcacheMiB = clamped
           # See the note at the other --dbcache parse site: this is what makes
           # the flag reach RocksDB at all.
-          if v > 0: utxoCacheOverrideMiB = max(v div 4, 256)
+          utxoCacheOverrideMiB = max(clamped div 4, 256)
         except ValueError:
           echo "Invalid dbcache: " & p.val
           quit(1)
@@ -2216,8 +2220,8 @@ proc runBlockImport*(config: NimrodConfig) =
   var cs = newChainState(networkDir / "chainstate", params)
   if config.ibdFlushInterval > 0:
     cs.ibdDiskFlushInterval = config.ibdFlushInterval
-  # --dbcache override (no-op when 0); set on the instance so the startIBD
-  # below inherits the raised IBD entry-count target.
+  # --dbcache override (no-op when 0 / omitted); set on the instance so the
+  # startIBD below inherits the configured IBD entry-count target.
   cs.setDbCache(config.dbcacheMiB)
 
   # Initialize genesis if needed
@@ -2767,9 +2771,9 @@ proc startNode*(config: NimrodConfig) {.async.} =
     info "assumevalid DISABLED (--noassumevalid): verifying ALL scripts from genesis"
   if config.ibdFlushInterval > 0:
     state.chainState.ibdDiskFlushInterval = config.ibdFlushInterval
-  # --dbcache override (no-op when 0); set once on the single ChainState
+  # --dbcache override (no-op when 0 / omitted); set once on the single ChainState
   # instance the daemon shares, so the SyncManager and RPC startIBD call
-  # sites inherit the raised byte ceiling + IBD entry target without each
+  # sites inherit the configured byte ceiling + IBD entry target without each
   # needing `config` plumbed through.
   state.chainState.setDbCache(config.dbcacheMiB)
 
