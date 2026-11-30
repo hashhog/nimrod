@@ -1531,12 +1531,40 @@ proc handleGetBlock(rpc: RpcServer, params: JsonNode): JsonNode =
 
   let blkOpt = rpc.chainState.db.getBlock(blockHash)
   if blkOpt.isNone:
-    # On-demand repair: a retained-range hole (header known, body gone)
-    # is queued for peer getdata. Still return -5 immediately — Core
-    # getblock is not a blocking fetch; getblockfrompeer is. The prefix
-    # below discoverFirstBody is not queued (no 600 G archive backfill).
-    if rpc.chainState != nil:
-      discard rpc.chainState.enqueueBodyRepair(blockHash)
+    let idxOpt =
+      if rpc.chainState != nil and rpc.chainState.db != nil:
+        rpc.chainState.db.getBlockIndex(blockHash)
+      else:
+        none(BlockIndex)
+    if idxOpt.isSome:
+      let idx = idxOpt.get()
+      # Match getblockchaininfo's pruned/pruneheight sources: an indexed block
+      # whose body was removed by the pruner or BlockFileManager reports Core's
+      # -1 "Block not available (pruned data)" without enqueuing backfill.
+      let prunerPruned =
+        rpc.pruner != nil and rpc.pruner.isPruning and
+        rpc.pruner.currentPruneHeight() >= 0 and
+        idx.height <= rpc.pruner.currentPruneHeight()
+      let bfmPruned =
+        rpc.blockFileManager != nil and rpc.blockFileManager.isPruneMode and
+        rpc.blockFileManager.getPruneHeight() > 0 and
+        idx.height < rpc.blockFileManager.getPruneHeight()
+      if prunerPruned or bfmPruned:
+        raise newRpcError(RpcMiscError, "Block not available (pruned data)")
+
+      # On-demand repair: a retained-range interior hole (above the first
+      # retained body, header known, body gone) is queued for peer getdata.
+      # The prefix below discoverFirstBody is not queued (no 600 G archive
+      # backfill).
+      if rpc.chainState.enqueueBodyRepair(blockHash):
+        raise newRpcError(RpcInvalidAddressOrKey, "Block not found")
+
+      # Unretained prefix / body-floor datadir (matching getblockchaininfo's
+      # discoverBodyFloor()): indexed block below the body floor reports Core's
+      # -1 "Block not available (pruned data)" instead of -5 "Block not found".
+      let bodyFloor = rpc.chainState.discoverBodyFloor()
+      if bodyFloor > 0 and idx.height < bodyFloor:
+        raise newRpcError(RpcMiscError, "Block not available (pruned data)")
     raise newRpcError(RpcInvalidAddressOrKey, "Block not found")
 
   let b = blkOpt.get()
