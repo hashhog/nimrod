@@ -294,7 +294,8 @@ suite "retained-range body hole backfill":
     let prefixHash = cs.db.getBlockHashByHeight(3).get()
     let rpc = rpcWithChainState(cs)
     let err = rpcErr(rpc, "getblock", %*[displayHash(prefixHash), 0])
-    check err.code == -5
+    check err.code == -1
+    check err.msg == "Block not available (pruned data)"
     check prefixHash notin cs.pendingBodyRepairs
     cs.close()
 

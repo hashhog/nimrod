@@ -242,6 +242,7 @@ const IncludedTests = [
   "test_pruned_getdata_disconnect",
   "test_pruned_getdata_handler",
   "test_pruned_history",
+  "test_pruned_getblock_errcode",
   "test_psbt",
   "test_psbt_convert_join",
   "test_psbt_emptyvin_gate",
