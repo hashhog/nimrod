@@ -296,6 +296,7 @@ const IncludedTests = [
   "test_submitpackage_shape",
   "test_sync",
   "test_sync_tip_single_source",
+  "test_sync_received_blocks_byte_cap",
   "test_t1_r5_parity",
   "test_t2_r5_parity",
   "test_sendrawtransaction_core_errors",
