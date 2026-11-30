@@ -304,6 +304,7 @@ const IncludedTests = [
   "test_taproot_op_success",
   "test_taproot_p1_gaps",
   "test_tapscript_validation_weight",
+  "test_cffix_tapscript_conditionstack",
   "test_template",
   "test_testnet4_genesis",
   "test_truc",
