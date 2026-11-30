@@ -167,6 +167,7 @@ const IncludedTests = [
   "test_header_sync_from_tip",
   "test_headers_continuity_antidos",
   "test_headerssync",
+  "test_cffix_tip_extend_min_chainwork",
   "test_ibd_cache_eviction",
   "test_ibd_durability",
   "test_ibd_unrequested_buffer",
