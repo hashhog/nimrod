@@ -32,7 +32,7 @@
 ##   * bitcoin-core/src/node/blockstorage.cpp::PruneOneBlockFile
 ##   * bitcoin-core/src/init.cpp (the `-prune=1` manual-mode branch)
 
-import std/[os, options, sets]
+import std/[os, options, sets, strutils]
 import chronicles
 import ./blockstore
 import ./chainstate
@@ -192,19 +192,34 @@ proc assumeUtxoFloor*(p: Pruner): int32 =
 # delete loop tracks actual byte savings.
 # ----------------------------------------------------------------------------
 
+proc estimateFlatBlockFileBytes(p: Pruner): uint64 =
+  ## Exact sum of on-disk `blk*.dat` files in the chainstate block directory.
+  if p.chainState == nil or p.chainState.db == nil or p.chainState.db.blockMgr == nil:
+    return 0
+  let dir = p.chainState.db.blockMgr.dataDir
+  if not dirExists(dir):
+    return 0
+  for kind, path in walkDir(dir):
+    if kind == pcFile:
+      let name = extractFilename(path)
+      if name.startsWith(BlockFilePrefix) and name.endsWith(BlockFileSuffix):
+        try:
+          result += uint64(getFileSize(path))
+        except OSError:
+          discard
+
 proc estimateBlockBodyBytes(p: Pruner): uint64 =
-  ## Approximate `cfBlocks` on-disk size by summing serialized lengths for
-  ## blocks at heights `[pruneHeight+1 .. tip]`. This is O(N); for a fully
-  ## synced node we cap the sample (N) so we don't stall the heartbeat.
+  ## Sum flat `blk*.dat` bytes plus an order-of-magnitude sample over any
+  ## legacy `cfBlocks` rows still present on an upgraded datadir.
+  let flatBytes = p.estimateFlatBlockFileBytes()
   let tip = p.chainState.bestHeight
   if tip < 0:
-    return 0
+    return flatBytes
   let startH = max(0'i32, p.pruneHeight + 1)
   if startH > tip:
-    return 0
+    return flatBytes
 
   var total: uint64 = 0
-  # Sample every Nth block when chain is long; multiply by N for the estimate.
   const MaxSamples = 256
   let span = tip - startH + 1
   let stride = if span > MaxSamples: span div MaxSamples else: 1'i32
@@ -216,28 +231,28 @@ proc estimateBlockBodyBytes(p: Pruner): uint64 =
       let raw = p.chainState.db.db.get(cfBlocks, blockKey(array[32, byte](hashOpt.get())))
       if raw.isSome:
         total += uint64(raw.get().len)
-        inc sampled
+      inc sampled
     h += stride
 
-  if sampled == 0:
-    return 0
-  # Project: average sample size * total span.
-  let avg = total div uint64(sampled)
-  avg * uint64(span)
+  let cfEstimate =
+    if sampled == 0: 0'u64
+    else: (total * uint64(span)) div uint64(sampled)
+  flatBytes + cfEstimate
 
 proc estimateUndoBytes(p: Pruner): uint64 =
-  ## Aggregate size of rev*.dat files. Inexpensive (1-3 stat() calls in
-  ## practice).
+  ## Aggregate size of rev*.dat files on disk.
   var total: uint64 = 0
   let dir = p.chainState.undoMgr.dataDir
-  for fileNum in 0'i32 .. 1024'i32:
-    let path = dir / blockstore.undoFileName(fileNum)
-    if not fileExists(path):
-      break
-    try:
-      total += uint64(getFileSize(path))
-    except OSError:
-      discard
+  if not dirExists(dir):
+    return 0
+  for kind, path in walkDir(dir):
+    if kind == pcFile:
+      let name = extractFilename(path)
+      if name.startsWith(UndoFilePrefix) and name.endsWith(BlockFileSuffix):
+        try:
+          total += uint64(getFileSize(path))
+        except OSError:
+          discard
   total
 
 proc estimateCurrentUsage*(p: Pruner): uint64 =
@@ -246,21 +261,18 @@ proc estimateCurrentUsage*(p: Pruner): uint64 =
 
 # ----------------------------------------------------------------------------
 # Core delete loop: walk heights up from `startHeight` and physically
-# remove block bodies (cfBlocks) + tx-index entries; clear the
-# BlockHaveData / BlockHaveUndo bits; advance pruneHeight.
+# remove block bodies (blk*.dat index + legacy cfBlocks) + tx-index entries;
+# clear the BlockHaveData / BlockHaveUndo bits; advance pruneHeight.
 # ----------------------------------------------------------------------------
 
 proc clearBlockHaveBits(idx: BlockIndex): BlockIndex =
   ## Return a copy of `idx` with the data/undo status bits cleared and
-  ## the undo position reset (matches Core's PruneOneBlockFile).
-  ## We signal "body has been pruned" by demoting the status to
-  ## `bsHeaderOnly` and resetting the undo position. Validated/invalid
-  ## terminal states are preserved (a block that already failed stays
-  ## failed) but in practice we only prune validated blocks anyway.
+  ## the file positions reset (matches Core's PruneOneBlockFile).
   result = idx
   if result.status == bsDataStored or result.status == bsValidated:
     result.status = bsHeaderOnly
   result.undoPos = FlatFilePos(fileNum: -1, pos: -1)
+  result.dataPos = FlatFilePos(fileNum: -1, pos: -1)
 
 proc pruneBlockBodyAtHeight(p: Pruner, h: int32, batch: WriteBatch): uint64 =
   ## Delete the block body + tx-index for the block at active-chain height h.
@@ -272,26 +284,34 @@ proc pruneBlockBodyAtHeight(p: Pruner, h: int32, batch: WriteBatch): uint64 =
   let k = blockKey(array[32, byte](bh))
 
   let raw = p.chainState.db.db.get(cfBlocks, k)
-  if raw.isNone:
-    return 0  # Already pruned.
-
-  let bytes = uint64(raw.get().len)
+  var blkOpt: Option[Block] = none(Block)
+  var bytes: uint64 = 0
+  if raw.isSome:
+    bytes = uint64(raw.get().len)
+    try:
+      blkOpt = some(deserializeBlock(raw.get()))
+    except CatchableError:
+      discard
+    except Exception:
+      discard
+  else:
+    blkOpt = p.chainState.db.getBlock(bh)
+    if blkOpt.isNone:
+      return 0  # Already pruned.
+    bytes = uint64(serialize(blkOpt.get()).len + StorageHeaderBytes)
 
   # Decode the block to find tx ids — we must drop the corresponding
   # tx-index entries so getrawtransaction stops returning a body that no
   # longer has its source block.
-  try:
-    let blk = deserializeBlock(raw.get())
-    for tx in blk.txs:
+  if blkOpt.isSome:
+    for tx in blkOpt.get().txs:
       let txid = tx.txid()
       batch.delete(cfTxIndex, txIndexKey(array[32, byte](txid)))
-  except CatchableError:
-    discard
-  except Exception:
-    discard
 
-  # Drop the block body itself.
+  # Drop any legacy cfBlocks row and clear the flat-file block index entry.
   batch.delete(cfBlocks, k)
+  if p.chainState.db.blockMgr != nil:
+    clearBlockBodyIndex(p.chainState.db.blockMgr, bh, batch)
 
   # Clear BlockHaveData/BlockHaveUndo bits in the block index. We reuse the
   # existing serializer so the on-disk format stays binary-compatible.
@@ -306,6 +326,126 @@ proc pruneBlockBodyAtHeight(p: Pruner, h: int32, batch: WriteBatch): uint64 =
 
   bytes
 
+proc parseDataFileNum(name, prefix: string): int32 =
+  if not name.startsWith(prefix) or not name.endsWith(BlockFileSuffix):
+    return -1
+  let numStr = name[prefix.len ..< name.len - BlockFileSuffix.len]
+  if numStr.len == 0:
+    return -1
+  try:
+    result = int32(parseInt(numStr))
+  except ValueError:
+    result = -1
+
+proc unlinkObsoleteBlockFiles(p: Pruner) =
+  ## Delete `blk*.dat` files whose blocks all lie at or below `pruneHeight`.
+  ## Mirrors Core's `FindFilesToPrune` + `PruneOneBlockFile` + `UnlinkPrunedFiles`:
+  ## never unlink the active append file or any file referenced by an unpruned
+  ## active-chain or side-branch block above `pruneHeight`.
+  if p.pruneHeight < 0 or p.chainState == nil or p.chainState.db == nil:
+    return
+  let bfm = p.chainState.db.blockMgr
+  if bfm == nil:
+    return
+  let dir = bfm.dataDir
+  if not dirExists(dir):
+    return
+
+  var referenced = initHashSet[int32]()
+  # Never unlink the active file currently receiving new blocks.
+  referenced.incl(bfm.currentFileNum)
+
+  let tip = p.chainState.bestHeight
+  let startH = max(0'i32, p.pruneHeight + 1)
+  var h = startH
+  while h <= tip:
+    let hashOpt = p.chainState.db.getBlockHashByHeight(h)
+    if hashOpt.isSome:
+      let bh = hashOpt.get()
+      let idxOpt = p.chainState.db.getBlockIndex(bh)
+      if idxOpt.isSome and idxOpt.get().dataPos.fileNum >= 0 and
+         idxOpt.get().dataPos.pos >= StorageHeaderBytes:
+        referenced.incl(idxOpt.get().dataPos.fileNum)
+      let bfeOpt = bfm.getBlockIndex(bh)
+      if bfeOpt.isSome and (bfeOpt.get().status and BlockHaveData) != 0 and
+         bfeOpt.get().fileNum >= 0:
+        referenced.incl(bfeOpt.get().fileNum)
+    inc h
+
+  # Also protect any file referenced by an off-chain block above pruneHeight,
+  # and record stale off-chain blocks at or below pruneHeight so their index
+  # entries can be cleared when their file is unlinked.
+  var staleByFile: seq[tuple[fileNum: int32, hash: BlockHash]] = @[]
+  for (key, value) in p.chainState.db.db.iterCf(cfBlockIndex):
+    if key.len == 32 and value.len > 0:
+      let idx = deserializeBlockIndex(value)
+      if idx.dataPos.fileNum >= 0 and idx.dataPos.pos >= StorageHeaderBytes and
+         idx.status in {bsDataStored, bsValidated}:
+        if idx.height > p.pruneHeight:
+          referenced.incl(idx.dataPos.fileNum)
+        else:
+          staleByFile.add((fileNum: idx.dataPos.fileNum, hash: idx.hash))
+    elif key.len == 33 and key[0] == byte('b') and value.len > 0:
+      let bfe = deserializeBlockIndexEntry(value)
+      if (bfe.status and BlockHaveData) != 0 and bfe.fileNum >= 0:
+        if bfe.height > p.pruneHeight:
+          referenced.incl(bfe.fileNum)
+        else:
+          var rawHash: array[32, byte]
+          copyMem(addr rawHash[0], unsafeAddr key[1], 32)
+          staleByFile.add((fileNum: bfe.fileNum, hash: BlockHash(rawHash)))
+
+  var filesToUnlink = initHashSet[int32]()
+  for kind, path in walkDir(dir):
+    if kind != pcFile:
+      continue
+    let fileNum = parseDataFileNum(extractFilename(path), BlockFilePrefix)
+    if fileNum < 0 or fileNum in referenced:
+      continue
+    let infoOpt = bfm.loadFileInfo(fileNum)
+    if infoOpt.isSome and int32(infoOpt.get().nHeightLast) > p.pruneHeight:
+      continue
+    filesToUnlink.incl(fileNum)
+
+  if filesToUnlink.len == 0:
+    return
+
+  # Clear any remaining stale side-branch index entries in the unlinked files.
+  let staleBatch = p.chainState.db.db.newWriteBatch()
+  defer: staleBatch.destroy()
+  var wroteStale = false
+  for item in staleByFile:
+    if item.fileNum in filesToUnlink:
+      clearBlockBodyIndex(bfm, item.hash, staleBatch)
+      let idxOpt = p.chainState.db.getBlockIndex(item.hash)
+      if idxOpt.isSome:
+        let cleared = clearBlockHaveBits(idxOpt.get())
+        staleBatch.put(cfBlockIndex, blockKey(array[32, byte](cleared.hash)),
+                       serializeBlockIndex(cleared))
+      wroteStale = true
+  if wroteStale:
+    p.chainState.db.db.write(staleBatch)
+
+  for fileNum in filesToUnlink:
+    bfm.closeFileHandleForPrune(fileNum)
+    let existingInfo = bfm.loadFileInfo(fileNum).get(BlockFileInfo())
+    bfm.saveFileInfo(fileNum, BlockFileInfo(
+      nBlocks: 0,
+      nSize: 0,
+      nUndoSize: 0,
+      nHeightFirst: existingInfo.nHeightFirst,
+      nHeightLast: existingInfo.nHeightLast,
+      nTimeFirst: 0,
+      nTimeLast: 0
+    ))
+    let blkPath = bfm.blockFilePath(fileNum)
+    if fileExists(blkPath):
+      try:
+        removeFile(blkPath)
+        info "pruner: unlinked obsolete block file", file = blkPath
+      except OSError as e:
+        warn "pruner: failed to unlink block file", file = blkPath, error = e.msg
+
 # ----------------------------------------------------------------------------
 # rev*.dat unlinker. We can only delete a rev file once *every* block whose
 # undo position lives in it has been pruned; otherwise a reorg below the
@@ -317,9 +457,7 @@ proc pruneBlockBodyAtHeight(p: Pruner, h: int32, batch: WriteBatch): uint64 =
 
 proc unlinkObsoleteUndoFiles(p: Pruner) =
   ## Walk the rev*.dat directory and delete files that are entirely below
-  ## the current pruneHeight. We approximate "entirely below" by checking
-  ## that no live block-index entry points at a position in this file; if
-  ## the file is unreferenced it's safe to unlink.
+  ## the current pruneHeight.
   if p.pruneHeight < 0:
     return
 
@@ -327,10 +465,11 @@ proc unlinkObsoleteUndoFiles(p: Pruner) =
   if not dirExists(dir):
     return
 
-  # Build a set of currently-referenced rev file numbers.
+  # Build a set of currently-referenced rev file numbers, plus currentFile.
   var referenced = initHashSet[int32]()
+  referenced.incl(p.chainState.undoMgr.currentFile)
   let tip = p.chainState.bestHeight
-  let startH = max(0'i32, p.pruneHeight)
+  let startH = max(0'i32, p.pruneHeight + 1)
   var h = startH
   while h <= tip:
     let hashOpt = p.chainState.db.getBlockHashByHeight(h)
@@ -340,12 +479,11 @@ proc unlinkObsoleteUndoFiles(p: Pruner) =
         referenced.incl(idxOpt.get().undoPos.fileNum)
     h += 1
 
-  # Walk rev*.dat 0..N until a gap; unlink anything not in `referenced`.
-  for fileNum in 0'i32 .. 4096'i32:
-    let path = dir / blockstore.undoFileName(fileNum)
-    if not fileExists(path):
-      break
-    if fileNum in referenced:
+  for kind, path in walkDir(dir):
+    if kind != pcFile:
+      continue
+    let fileNum = parseDataFileNum(extractFilename(path), UndoFilePrefix)
+    if fileNum < 0 or fileNum in referenced:
       continue
     try:
       removeFile(path)
@@ -406,6 +544,7 @@ proc pruneToHeight*(p: Pruner, requestedTarget: int32): int32 =
     p.chainState.db.db.write(batch)
     p.pruneHeight = lastPruned
     p.savePruneState()
+    p.unlinkObsoleteBlockFiles()
     p.unlinkObsoleteUndoFiles()
     info "pruner: pruned block bodies",
          from_height = startH, to_height = lastPruned,

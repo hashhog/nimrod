@@ -6,6 +6,7 @@
 import std/[options, tables, os, algorithm, strutils, sets, atomics, locks]
 import ./db
 import ./undo
+import ./blockstore as bstore
 import ../primitives/[types, serialize]
 import ../crypto/hashing
 import ../crypto/muhash
@@ -128,6 +129,7 @@ type
     failureFlags*: BlockFailureFlags  ## Failure flags for invalidateblock/reconsiderblock
     sequenceId*: int32           ## For preciousblock: lower = more precious
     nTx*: int32                  ## Number of transactions in this block (0 = unknown)
+    dataPos*: FlatFilePos        ## Position of block body in blk*.dat (-1 if legacy/header-only)
 
   UtxoEntry* = object
     output*: TxOut
@@ -141,6 +143,7 @@ type
   ## ChainDb provides raw database access
   ChainDb* = ref object
     db*: Database
+    blockMgr*: bstore.BlockFileManager
     bestBlockHash*: BlockHash
     bestHeight*: int32
     # IBD unflushed block-index shadow.
@@ -509,6 +512,9 @@ proc serializeBlockIndex*(idx: BlockIndex): seq[byte] =
   w.writeInt32LE(idx.sequenceId)
   # Serialize nTx (W57: transaction count per block for getblockheader RPC)
   w.writeInt32LE(idx.nTx)
+  # Serialize flat-file block body coordinates (blk*.dat)
+  w.writeInt32LE(idx.dataPos.fileNum)
+  w.writeInt32LE(idx.dataPos.pos)
   w.data
 
 proc deserializeBlockIndex*(data: seq[byte]): BlockIndex =
@@ -538,6 +544,12 @@ proc deserializeBlockIndex*(data: seq[byte]): BlockIndex =
     result.nTx = r.readInt32LE()
   else:
     result.nTx = 0
+  # Deserialize flat-file block body position (backward compatible with cfBlocks rows)
+  if r.remaining() >= 8:
+    result.dataPos.fileNum = r.readInt32LE()
+    result.dataPos.pos = r.readInt32LE()
+  else:
+    result.dataPos = FlatFilePos(fileNum: -1, pos: -1)
 
 # Serialization for UtxoEntry
 
@@ -605,8 +617,20 @@ proc recoverFromSnapshotCrash*(cdb: ChainDb): bool
 
 proc openChainDb*(path: string): ChainDb =
   ## Open the chain database
+  let rawDb = openDatabase(path)
+  var defaultParams = mainnetParams()
+  let blk0Path = path / "blocks" / bstore.blockFileName(0)
+  if fileExists(blk0Path):
+    var f: File
+    if open(f, blk0Path, fmRead):
+      var magic: array[4, byte]
+      if readBuffer(f, addr magic[0], 4) == 4:
+        defaultParams.networkMagic = magic
+      close(f)
+
   result = ChainDb(
-    db: openDatabase(path),
+    db: rawDb,
+    blockMgr: bstore.newBlockFileManager(path, defaultParams, rawDb),
     bestBlockHash: BlockHash(default(array[32, byte])),
     bestHeight: -1,
     ibdIndexByHash: initTable[BlockHash, BlockIndex](),
@@ -648,6 +672,8 @@ proc openChainDb*(path: string): ChainDb =
     result.bestHeight = r.readInt32LE()
 
 proc close*(cdb: var ChainDb) =
+  if cdb.blockMgr != nil:
+    cdb.blockMgr.close()
   cdb.db.close()
 
 # Block storage (ChainDb)
@@ -669,40 +695,109 @@ template shadowReadScope() =
   defer:
     if srl != nil: releaseChain(srl[])
 
-proc storeBlock*(cdb: ChainDb, blk: Block) =
-  ## Store full block data
-  let headerBytes = serialize(blk.header)
-  let hash = doubleSha256(headerBytes)
-
-  cdb.db.put(cfBlocks, blockKey(hash), serialize(blk))
-
-proc getBlock*(cdb: ChainDb, hash: BlockHash): Option[Block] =
-  ## Retrieve block by hash
-  let data = cdb.db.get(cfBlocks, blockKey(array[32, byte](hash)))
-  if data.isSome:
-    return some(deserializeBlock(data.get()))
-  none(Block)
-
 proc getBlockHashByHeight*(cdb: ChainDb, height: int32): Option[BlockHash] {.gcsafe.}
 proc getBlockIndex*(cdb: ChainDb, hash: BlockHash): Option[BlockIndex]
+proc putBlockIndexHashOnly*(cdb: ChainDb, idx: BlockIndex)
+
+proc storeBlock*(cdb: ChainDb, blk: Block) {.gcsafe, raises: [CatchableError].} =
+  ## Store full block data once in flat `blk*.dat` files and record file
+  ## coordinates in `cfBlockIndex` (no `cfBlocks` writes on new blocks).
+  if cdb == nil:
+    return
+  {.cast(gcsafe).}:
+    try:
+      let headerBytes = serialize(blk.header)
+      let blockHash = BlockHash(doubleSha256(headerBytes))
+      let idxOpt = cdb.getBlockIndex(blockHash)
+      let height = if idxOpt.isSome: idxOpt.get().height else: 0'i32
+      if cdb.blockMgr != nil:
+        let posOpt = bstore.storeBlock(cdb.blockMgr, blk, height)
+        if posOpt.isSome and idxOpt.isSome:
+          var idx = idxOpt.get()
+          idx.dataPos = FlatFilePos(fileNum: posOpt.get().fileNum,
+                                    pos: posOpt.get().dataPos)
+          cdb.putBlockIndexHashOnly(idx)
+    except CatchableError as e:
+      raise e
+    except Exception as e:
+      raise newException(ChainStateError, e.msg)
+
+proc getBlock*(cdb: ChainDb, hash: BlockHash): Option[Block] {.gcsafe, raises: [CatchableError].} =
+  ## Retrieve block by hash: read flat `blk*.dat` first (via `blockMgr` or
+  ## `BlockIndex.dataPos`), falling back to `cfBlocks` for pre-existing datadirs.
+  if cdb == nil:
+    return none(Block)
+  {.cast(gcsafe).}:
+    try:
+      if cdb.blockMgr != nil:
+        let loaded = bstore.loadBlock(cdb.blockMgr, hash)
+        if loaded.isSome:
+          return loaded
+        let idxOpt = cdb.getBlockIndex(hash)
+        if idxOpt.isSome:
+          let dp = idxOpt.get().dataPos
+          if dp.fileNum >= 0 and dp.pos >= bstore.StorageHeaderBytes and
+             idxOpt.get().status in {bsDataStored, bsValidated}:
+            let (blk, ok) = bstore.readBlockFromDisk(
+              cdb.blockMgr, bstore.BlockFilePos(fileNum: dp.fileNum, dataPos: dp.pos), hash)
+            if ok:
+              return some(blk)
+      if cdb.db == nil:
+        return none(Block)
+      let data = cdb.db.get(cfBlocks, blockKey(array[32, byte](hash)))
+      if data.isSome:
+        return some(deserializeBlock(data.get()))
+      return none(Block)
+    except CatchableError as e:
+      raise e
+    except Exception as e:
+      raise newException(ChainStateError, e.msg)
 
 proc hasBlockBody*(cdb: ChainDb, hash: BlockHash): bool {.gcsafe, raises: [].} =
-  ## True iff cfBlocks holds a row for `hash`. Does not deserialize.
-  if cdb == nil or cdb.db == nil:
+  ## True iff `blk*.dat` (or a legacy `cfBlocks` row) holds the body for `hash`.
+  if cdb == nil:
     return false
-  try:
-    result = cdb.db.hasKey(cfBlocks, blockKey(array[32, byte](hash)))
-  except CatchableError:
-    result = false
-  except Exception:
-    result = false
+  {.cast(gcsafe).}:
+    try:
+      if cdb.blockMgr != nil:
+        if bstore.hasBlockOnDisk(cdb.blockMgr, hash):
+          return true
+        let idxOpt = cdb.getBlockIndex(hash)
+        if idxOpt.isSome:
+          let dp = idxOpt.get().dataPos
+          if dp.fileNum >= 0 and dp.pos >= bstore.StorageHeaderBytes and
+             idxOpt.get().status in {bsDataStored, bsValidated} and
+             bstore.hasValidBlockAtPos(
+               cdb.blockMgr, bstore.BlockFilePos(fileNum: dp.fileNum, dataPos: dp.pos), hash):
+            return true
+      if cdb.db == nil:
+        return false
+      result = cdb.db.hasKey(cfBlocks, blockKey(array[32, byte](hash)))
+    except CatchableError:
+      result = false
+    except Exception:
+      result = false
 
-proc deleteBlockBody*(cdb: ChainDb, hash: BlockHash) =
-  ## Drop the cfBlocks row for `hash`. Height index and UTXO set are
-  ## untouched — this is the test/audit way to punch the 967000-shaped hole.
-  if cdb == nil or cdb.db == nil:
+proc deleteBlockBody*(cdb: ChainDb, hash: BlockHash) {.gcsafe, raises: [CatchableError].} =
+  ## Drop the body reference in `cfBlockIndex` (and any legacy `cfBlocks` row)
+  ## for `hash`. Height index and UTXO set stay untouched.
+  if cdb == nil:
     return
-  cdb.db.delete(cfBlocks, blockKey(array[32, byte](hash)))
+  {.cast(gcsafe).}:
+    try:
+      if cdb.blockMgr != nil:
+        bstore.clearBlockBodyIndex(cdb.blockMgr, hash)
+      let idxOpt = cdb.getBlockIndex(hash)
+      if idxOpt.isSome and idxOpt.get().dataPos.pos >= bstore.StorageHeaderBytes:
+        var idx = idxOpt.get()
+        idx.dataPos = FlatFilePos(fileNum: -1, pos: -1)
+        cdb.putBlockIndexHashOnly(idx)
+      if cdb.db != nil:
+        cdb.db.delete(cfBlocks, blockKey(array[32, byte](hash)))
+    except CatchableError as e:
+      raise e
+    except Exception as e:
+      raise newException(ChainStateError, e.msg)
 
 proc heightHasBody*(cdb: ChainDb, height: int32): bool {.gcsafe, raises: [].} =
   ## True iff the height→hash index resolves and cfBlocks holds that body.
@@ -1612,6 +1707,8 @@ proc storageDir*(cs: ChainState): string =
 proc newChainState*(dbPath: string, params: ConsensusParams): ChainState =
   ## Create a new ChainState with given path and consensus params
   let cdb = openChainDb(dbPath)
+  if cdb.blockMgr != nil:
+    cdb.blockMgr.params = params
   result = ChainState(
     db: cdb,
     bestBlockHash: cdb.bestBlockHash,
@@ -2149,9 +2246,6 @@ proc connectBlock*(cs: var ChainState, blk: Block, height: int32): ChainStateRes
   let batch = cs.db.db.newWriteBatch()
   defer: batch.destroy()
 
-  # Store full block data
-  batch.put(cfBlocks, blockKey(array[32, byte](blockHash)), serialize(blk))
-
   # Genesis block: skip transaction connection.
   #
   # Bitcoin Core special-cases the genesis block at the top of `ConnectBlock`
@@ -2262,7 +2356,20 @@ proc connectBlock*(cs: var ChainState, blk: Block, height: int32): ChainStateRes
   var newTotalWork = cs.totalWork
   addWork(newTotalWork, blockWork)
 
-  # Create block index entry with undo position
+  # Write block body once to flat blk*.dat before committing the index/tip batch.
+  var blkDataPos = FlatFilePos(fileNum: -1, pos: -1)
+  if cs.db.blockMgr != nil:
+    var posOpt = bstore.storeBlock(cs.db.blockMgr, blk, height, batch)
+    if posOpt.isNone:
+      posOpt = bstore.storeBlock(cs.db.blockMgr, blk, height, batch)
+      if posOpt.isNone:
+        abortNode("failed to write block data for block " & $blockHash)
+        return err(fatalErrorToken & ": failed to write block data for block " &
+                   $blockHash)
+    blkDataPos = FlatFilePos(fileNum: posOpt.get().fileNum, pos: posOpt.get().dataPos)
+    bstore.stageMetaToBatch(cs.db.blockMgr, batch)
+
+  # Create block index entry with undo and flat-file body positions
   let idx = BlockIndex(
     hash: blockHash,
     height: height,
@@ -2271,7 +2378,8 @@ proc connectBlock*(cs: var ChainState, blk: Block, height: int32): ChainStateRes
     header: blk.header,
     totalWork: newTotalWork,
     undoPos: undoPos,
-    nTx: int32(blk.txs.len)
+    nTx: int32(blk.txs.len),
+    dataPos: blkDataPos
   )
   batch.put(cfBlockIndex, blockKey(array[32, byte](blockHash)), serializeBlockIndex(idx))
   batch.put(cfBlockIndex, blockIndexKey(height), @(array[32, byte](blockHash)))
@@ -2294,8 +2402,10 @@ proc connectBlock*(cs: var ChainState, blk: Block, height: int32): ChainStateRes
   let rawDb = cs.db.db
   if not retryOnceOrAbort("connectBlock chainstate write",
                           proc() {.gcsafe.} = rawDb.write(batch)):
+    bstore.discardStagedBlock(cs.db.blockMgr, blockHash)
     return err(fatalErrorToken & ": chainstate write failed for block " &
                $blockHash & " (" & fatalMessage() & ")")
+  bstore.clearStagedAfterCommit(cs.db.blockMgr)
 
   # Committed: now (and only now) update in-memory state.
   when defined(nimrodRaceHooks):
@@ -2418,7 +2528,12 @@ proc flushIBDBatch*(cs: var ChainState) =
     # Commit the entire batch atomically AND crash-durably (WAL + fsync).
     # See the proc docstring: a plain `write` is only memtable-durable while
     # IBD has the WAL disabled, which opens a tip-vs-UTXO desync window.
+    # Fsync active blk*.dat and stage BlockFileInfo + lastBlockFileKey first so
+    # every body in this window is durable on disk before the tip advances.
+    let flushedBlocks = cs.ibdBatchBlocks
+    bstore.stageMetaToBatch(cs.db.blockMgr, cs.ibdBatch)
     cs.db.db.writeSynced(cs.ibdBatch)
+    bstore.clearStagedAfterCommit(cs.db.blockMgr)
 
     # Reset batch
     cs.ibdBatch.clear()
@@ -2454,6 +2569,18 @@ proc flushIBDBatch*(cs: var ChainState) =
     # entries are ever evicted, so no dirty write is ever dropped.
     let cacheBefore = cs.cacheSize
     cs.evictCleanEntries()
+    if cs.cacheSize * EstimatedEntryBytes >= cs.maxCacheBytes:
+      let targetBytes = cs.maxCacheBytes div 2
+      var curBytes = cs.cacheSize * EstimatedEntryBytes
+      var extraRemove: seq[OutPoint] = @[]
+      for op, _ in cs.utxoCache:
+        if curBytes <= targetBytes:
+          break
+        extraRemove.add(op)
+        curBytes -= EstimatedEntryBytes
+      for op in extraRemove:
+        cs.utxoCache.del(op)
+        dec cs.cacheSize
     # Report the BUDGET alongside the counts. Without it, "cacheAfter ==
     # cacheBefore" on every flush is indistinguishable from "cache is healthily
     # under budget" — which is precisely how a 2x-low EstimatedEntryBytes hid
@@ -2462,7 +2589,7 @@ proc flushIBDBatch*(cs: var ChainState) =
          cacheBefore = cacheBefore, cacheAfter = cs.cacheSize,
          cacheMiB = (cs.cacheSize * EstimatedEntryBytes) div (1024 * 1024),
          budgetMiB = cs.maxCacheBytes div (1024 * 1024),
-         batchBlocks = IbdBatchFlushInterval
+         batchBlocks = flushedBlocks
 
 proc flushToDiskIfNeeded*(cs: var ChainState, force: bool = false) =
   ## Force all memtables to SST files if enough blocks have accumulated
@@ -2545,6 +2672,13 @@ proc flushStateForShutdown*(cs: var ChainState) =
     info "flushing IBD batch before shutdown", height = cs.bestHeight
     cs.stopIBD()
     if isFatal():
+      return
+    if cs.db.bestBlockHash == cs.bestBlockHash and cs.db.bestHeight == cs.bestHeight:
+      bstore.syncActiveFile(cs.db.blockMgr)
+      cs.utxoCache.clear()
+      cs.cacheSize = 0
+      info "chainstate flushed for shutdown", height = cs.bestHeight,
+           hash = $cs.bestBlockHash, coins = 0
       return
   let batch = cs.db.db.newWriteBatch()
   defer: batch.destroy()
@@ -2990,28 +3124,30 @@ proc computeUtxoSetInfoAt*(v: DbSnapshotView, hashType: CoinStatsHashType,
         raiseIfUtxoWalkShutdown()
   finishUtxoStats(result, acc)
 
-proc maybeRetainIbdBody(cs: var ChainState, blk: Block, blockHash: BlockHash) =
-  ## Persist every IBD-connected body (Core AcceptBlock writes the body
-  ## before ConnectBlock; the invariant is connected => readable).
-  ##
-  ## Genesis IBD used to skip cfBlocks for throughput "so the datadir does
-  ## not balloon", while the version message still advertised NODE_NETWORK.
-  ## The node then answered getdata for blocks it had just validated with
-  ## notfound: two Core peers linked only through a genesis-synced nimrod
-  ## never converged (regtest relay test, 2026-09-26: B stayed at 0 while A
-  ## was at 101). A non-pruned full node keeps and serves every body; disk
-  ## is bounded by --prune, which also drops NODE_NETWORK.
-  ##
-  ## The body goes in the same writeSynced batch as the tip pointer so a
-  ## crash cannot advance the tip past a missing body, and also lands in
-  ## the memtable so getBlock sees it before the next flush (WriteBatch is
-  ## not readable).
+const
+  ## Maximum staged RocksDB WriteBatch byte size during IBD before forcing a
+  ## mid-window checkpoint flush (256 MiB).
+  IbdMaxBatchBytes* = 256 * 1024 * 1024
+
+proc maybeRetainIbdBody(cs: var ChainState, blk: Block, blockHash: BlockHash,
+                        height: int32): ChainStateResult[FlatFilePos] =
+  ## Persist every IBD-connected body once to flat `blk*.dat` files and stage
+  ## its file coordinates into `cs.ibdBatch` (`cfBlockIndex`), without staging
+  ## serialized block bodies in `cs.ibdBatch` (`cfBlocks`) or duplicating writes
+  ## via `cs.db.storeBlock`.
   if cs.ibdBatch == nil:
-    return
+    return ok(FlatFilePos(fileNum: -1, pos: -1))
   cs.ibdStoreBodies = true
-  let bodyBytes = serialize(blk)
-  cs.ibdBatch.put(cfBlocks, blockKey(array[32, byte](blockHash)), bodyBytes)
-  cs.db.storeBlock(blk)
+  if cs.db.blockMgr == nil:
+    return ok(FlatFilePos(fileNum: -1, pos: -1))
+  var posOpt = bstore.storeBlock(cs.db.blockMgr, blk, height, cs.ibdBatch)
+  if posOpt.isNone:
+    posOpt = bstore.storeBlock(cs.db.blockMgr, blk, height, cs.ibdBatch)
+    if posOpt.isNone:
+      abortNode("failed to write IBD block data for block " & $blockHash)
+      return err(FlatFilePos, fatalErrorToken &
+                 ": failed to write IBD block data for block " & $blockHash)
+  ok(FlatFilePos(fileNum: posOpt.get().fileNum, pos: posOpt.get().dataPos))
 
 proc connectBlockIBD*(cs: var ChainState, blk: Block, height: int32): ChainStateResult[void] =
   ## Fast-path block connection for IBD
@@ -3092,7 +3228,10 @@ proc connectBlockIBD*(cs: var ChainState, blk: Block, height: int32): ChainState
   # Body first, while bestBlockHash is still the parent: a crash after this
   # write and before the tip batch commits leaves an extra body, never a
   # connected-without-body hole. Pass 2 cannot fail.
-  maybeRetainIbdBody(cs, blk, blockHash)
+  let bodyRes = maybeRetainIbdBody(cs, blk, blockHash, height)
+  if not bodyRes.isOk:
+    return err(bodyRes.error)
+  let blkDataPos = bodyRes.value
 
   # ── PASS 2: apply mutations (guaranteed to succeed by pass 1). ───────────
   for txIdx, tx in blk.txs:
@@ -3147,7 +3286,8 @@ proc connectBlockIBD*(cs: var ChainState, blk: Block, height: int32): ChainState
     header: blk.header,
     totalWork: cs.totalWork,
     undoPos: FlatFilePos(fileNum: -1, pos: -1),
-    nTx: int32(blk.txs.len)
+    nTx: int32(blk.txs.len),
+    dataPos: blkDataPos
   )
   cs.ibdBatch.put(cfBlockIndex, blockKey(array[32, byte](blockHash)), serializeBlockIndex(idx))
   cs.ibdBatch.put(cfBlockIndex, blockIndexKey(height), @(array[32, byte](blockHash)))
@@ -3180,7 +3320,11 @@ proc connectBlockIBD*(cs: var ChainState, blk: Block, height: int32): ChainState
   # (It used to raise out of here after the tip had advanced; the caller then
   # retried the block, read its own spends as missing inputs and persisted a
   # BLOCK_FAILED_VALID mark + punished the peer for a valid block.)
-  discard cs.guardedIbdFlush(flushBatch = cs.ibdBatchBlocks >= IbdBatchFlushInterval)
+  let needBatchFlush =
+    cs.ibdBatchBlocks >= IbdBatchFlushInterval or
+    cs.cacheSize * EstimatedEntryBytes >= cs.maxCacheBytes or
+    cs.ibdBatch.byteSize() >= IbdMaxBatchBytes
+  discard cs.guardedIbdFlush(flushBatch = needBatchFlush)
 
   # Wake the wait-family RPCs on this IBD tip advance (Core KernelNotifications
   # blockTip / WaitTipChanged fires during IBD too). Best-effort.
@@ -3324,6 +3468,9 @@ proc adoptAppliedBlock*(cs: var ChainState, blk: Block, height: int32): ChainSta
         cs.ibdDeletedUtxos.del(ck)
 
   # ── connectBlockIBD bookkeeping tail ──
+  let adoptBodyRes = maybeRetainIbdBody(cs, blk, blockHash, height)
+  if not adoptBodyRes.isOk:
+    return err(adoptBodyRes.error)
   let blockWork = calculateBlockWork(blk.header.bits)
   addWork(cs.totalWork, blockWork)
 
@@ -3335,7 +3482,8 @@ proc adoptAppliedBlock*(cs: var ChainState, blk: Block, height: int32): ChainSta
     header: blk.header,
     totalWork: cs.totalWork,
     undoPos: FlatFilePos(fileNum: -1, pos: -1),
-    nTx: int32(blk.txs.len)
+    nTx: int32(blk.txs.len),
+    dataPos: adoptBodyRes.value
   )
   cs.ibdBatch.put(cfBlockIndex, blockKey(array[32, byte](blockHash)), serializeBlockIndex(idx))
   cs.ibdBatch.put(cfBlockIndex, blockIndexKey(height), @(array[32, byte](blockHash)))
@@ -4201,8 +4349,19 @@ proc handleReorg*(cs: var ChainState, forkPoint: BlockHash, newChain: seq[Block]
                    $blockHash)
       undoPos = pos
 
-    # Store full block data.
-    batch.put(cfBlocks, blockKey(array[32, byte](blockHash)), serialize(blk))
+    # Store full block body in flat blk*.dat (idempotent if already stored on side-branch).
+    var blkDataPos = FlatFilePos(fileNum: -1, pos: -1)
+    if cs.db.blockMgr != nil:
+      var posOpt = bstore.storeBlock(cs.db.blockMgr, blk, newHeight, batch)
+      if posOpt.isNone:
+        posOpt = bstore.storeBlock(cs.db.blockMgr, blk, newHeight, batch)
+        if posOpt.isNone:
+          rollbackInMemory()
+          cs.lastRejectedBlock = BlockHash(default(array[32, byte]))
+          abortNode("failed to write block data for block " & $blockHash & " (reorg)")
+          return err(fatalErrorToken & ": failed to write block data for block " &
+                     $blockHash)
+      blkDataPos = FlatFilePos(fileNum: posOpt.get().fileNum, pos: posOpt.get().dataPos)
 
     # Accumulate this block's transaction fees so the coinbase-value ceiling
     # (bad-cb-amount) can be enforced below, exactly as Bitcoin Core does in
@@ -4348,7 +4507,7 @@ proc handleReorg*(cs: var ChainState, forkPoint: BlockHash, newChain: seq[Block]
     let blockWork = calculateBlockWork(blk.header.bits)
     addWork(cs.totalWork, blockWork)
 
-    # Block index entry (with undo position) + height -> hash mapping.
+    # Block index entry (with undo and flat-file body positions) + height -> hash mapping.
     let idx = BlockIndex(
       hash: blockHash,
       height: newHeight,
@@ -4357,7 +4516,8 @@ proc handleReorg*(cs: var ChainState, forkPoint: BlockHash, newChain: seq[Block]
       header: blk.header,
       totalWork: cs.totalWork,
       undoPos: undoPos,
-      nTx: int32(blk.txs.len)
+      nTx: int32(blk.txs.len),
+      dataPos: blkDataPos
     )
     batch.put(cfBlockIndex, blockKey(array[32, byte](blockHash)), serializeBlockIndex(idx))
     batch.put(cfBlockIndex, blockIndexKey(newHeight), @(array[32, byte](blockHash)))
@@ -4387,13 +4547,17 @@ proc handleReorg*(cs: var ChainState, forkPoint: BlockHash, newChain: seq[Block]
   # restores the pre-reorg tip/cache/work (nothing was forgotten), and the
   # fatal-error token is local in every classifier: the branch is neither
   # marked nor is its sender punished.
+  if cs.db.blockMgr != nil:
+    bstore.stageMetaToBatch(cs.db.blockMgr, batch)
   let rawDb = cs.db.db
   if not retryOnceOrAbort("reorg chainstate write",
                           proc() {.gcsafe.} = rawDb.write(batch)):
+    bstore.clearStagedAfterCommit(cs.db.blockMgr)
     cs.lastRejectedBlock = BlockHash(default(array[32, byte]))
     return err(fatalErrorToken & ": reorg chainstate write failed (" &
                fatalMessage() & ")")
   committed = true
+  bstore.clearStagedAfterCommit(cs.db.blockMgr)
 
   # Clear the tentative-delete override; from here on getUtxo can read
   # straight from RocksDB and see the post-reorg state.
@@ -4691,6 +4855,11 @@ proc acceptSideBranchBlock*(
     if priorIdx.isSome and priorIdx.get().status == bsValidated: bsValidated
     else: bsDataStored
   cs.db.storeBlock(blk)
+  var sideDataPos = FlatFilePos(fileNum: -1, pos: -1)
+  if cs.db.blockMgr != nil:
+    let bfeOpt = bstore.getBlockIndex(cs.db.blockMgr, blockHash)
+    if bfeOpt.isSome:
+      sideDataPos = FlatFilePos(fileNum: bfeOpt.get().fileNum, pos: bfeOpt.get().dataPos)
   let sideIdx = BlockIndex(
     hash: blockHash,
     height: newHeight,
@@ -4701,7 +4870,8 @@ proc acceptSideBranchBlock*(
     undoPos: FlatFilePos(fileNum: -1, pos: -1),
     failureFlags: BLOCK_NO_FAILURE,
     sequenceId: 0,
-    nTx: int32(blk.txs.len)
+    nTx: int32(blk.txs.len),
+    dataPos: sideDataPos
   )
   cs.db.putBlockIndexHashOnly(sideIdx)
   cs.noteBlockReceived(blockHash, newHeight)
@@ -4765,6 +4935,11 @@ proc storeRejectedTipExtension*(cs: var ChainState, blk: Block,
   var totalWork = prevIdx.totalWork
   addWork(totalWork, calculateBlockWork(blk.header.bits))
   cs.db.storeBlock(blk)
+  var rejDataPos = FlatFilePos(fileNum: -1, pos: -1)
+  if cs.db.blockMgr != nil:
+    let bfeOpt = bstore.getBlockIndex(cs.db.blockMgr, blockHash)
+    if bfeOpt.isSome:
+      rejDataPos = FlatFilePos(fileNum: bfeOpt.get().fileNum, pos: bfeOpt.get().dataPos)
   cs.db.putBlockIndexHashOnly(BlockIndex(
     hash: blockHash,
     height: prevIdx.height + 1,
@@ -4775,7 +4950,8 @@ proc storeRejectedTipExtension*(cs: var ChainState, blk: Block,
     undoPos: FlatFilePos(fileNum: -1, pos: -1),
     failureFlags: BLOCK_NO_FAILURE,
     sequenceId: 0,
-    nTx: int32(blk.txs.len)
+    nTx: int32(blk.txs.len),
+    dataPos: rejDataPos
   ))
   cs.noteBlockReceived(blockHash, prevIdx.height + 1)
   blockHash
@@ -4805,8 +4981,24 @@ proc applyBlock*(cdb: ChainDb, blk: Block, height: int32) =
          height = height
     return
 
-  # Store full block data
-  batch.put(cfBlocks, blockKey(array[32, byte](blockHash)), serialize(blk))
+  # Gate 6: after AbortNode nothing advances the chain.
+  if isFatal():
+    return
+
+  # Store full block body once in flat blk*.dat before committing the index/tip
+  # batch. Mirror connectBlock: retry once on transient I/O failure, then
+  # abortNode and return without committing the UTXO/index/tip batch or clearing
+  # any uncommitted staged overlay as committed.
+  var applyDataPos = FlatFilePos(fileNum: -1, pos: -1)
+  if cdb.blockMgr != nil:
+    var posOpt = bstore.storeBlock(cdb.blockMgr, blk, height, batch)
+    if posOpt.isNone:
+      posOpt = bstore.storeBlock(cdb.blockMgr, blk, height, batch)
+      if posOpt.isNone:
+        abortNode("failed to write block data for block " & $blockHash)
+        return
+    applyDataPos = FlatFilePos(fileNum: posOpt.get().fileNum, pos: posOpt.get().dataPos)
+    bstore.stageMetaToBatch(cdb.blockMgr, batch)
 
   # Genesis block: skip transaction connection — see `connectBlock` (above)
   # for the full rationale and Bitcoin Core reference
@@ -4868,7 +5060,8 @@ proc applyBlock*(cdb: ChainDb, blk: Block, height: int32) =
     prevHash: blk.header.prevBlock,
     header: blk.header,
     totalWork: totalWork,
-    nTx: int32(blk.txs.len)
+    nTx: int32(blk.txs.len),
+    dataPos: applyDataPos
   )
   batch.put(cfBlockIndex, blockKey(array[32, byte](blockHash)), serializeBlockIndex(idx))
   batch.put(cfBlockIndex, blockIndexKey(height), @(array[32, byte](blockHash)))
@@ -4881,8 +5074,13 @@ proc applyBlock*(cdb: ChainDb, blk: Block, height: int32) =
   # W93: persist totalWork in cfMeta for crash-recovery consistency.
   batch.put(cfMeta, metaKey("totalwork"), @totalWork)
 
-  # Commit atomically
-  cdb.db.write(batch)
+  # Commit atomically (same retry-once + AbortNode discipline as connectBlock)
+  let rawDb = cdb.db
+  if not retryOnceOrAbort("applyBlock chainstate write",
+                          proc() {.gcsafe.} = rawDb.write(batch)):
+    bstore.discardStagedBlock(cdb.blockMgr, blockHash)
+    return
+  bstore.clearStagedAfterCommit(cdb.blockMgr)
 
   # Update in-memory state
   cdb.bestBlockHash = blockHash

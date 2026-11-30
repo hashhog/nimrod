@@ -15,11 +15,16 @@
 ## - Bitcoin Core: node/blockstorage.cpp (PruneOneBlockFile, FindFilesToPrune)
 ## - Bitcoin Core: flatfile.cpp (FlatFileSeq, FlatFilePos)
 
-import std/[os, options, streams, strformat, sets, algorithm]
+import std/[os, options, streams, strformat, sets, algorithm, tables, locks, posix]
 import ./db
 import ../primitives/[types, serialize]
 import ../crypto/hashing
 import ../consensus/params
+
+when defined(linux):
+  const FALLOC_FL_KEEP_SIZE = 0x01.cint
+  proc c_fallocate(fd: cint, mode: cint, offset: Off, len: Off): cint
+    {.importc: "fallocate", header: "<fcntl.h>".}
 
 type
   BlockStoreError* = object of CatchableError
@@ -59,6 +64,14 @@ type
     db*: Database         ## RocksDB for block index
     pruneTarget*: uint64  ## Prune target in bytes (0 = disabled)
     pruneMode*: bool      ## Whether pruning is enabled
+    maxBlockfileSize*: int
+    ioLock: Lock
+    writeFile: File
+    writeFileOpen: bool
+    writeFileNum: int32
+    stagedEntries: Table[BlockHash, BlockIndexEntry]
+    dirtyFileInfos: Table[int32, BlockFileInfo]
+    dirtyLastFileNum: bool
 
 const
   BlockFilePrefix* = "blk"
@@ -91,13 +104,24 @@ const
 # File name helpers
 # ============================================================================
 
-proc blockFileName*(fileNum: int32): string =
-  ## Generate block file name: blk00000.dat, blk00001.dat, etc.
-  fmt"{BlockFilePrefix}{fileNum:05d}{BlockFileSuffix}"
+proc padFileNum(fileNum: int32): string {.inline, raises: [].} =
+  let raw = $fileNum
+  if raw.len >= 5:
+    return raw
+  result = newString(5)
+  let pad = 5 - raw.len
+  for i in 0 ..< pad:
+    result[i] = '0'
+  for i in 0 ..< raw.len:
+    result[pad + i] = raw[i]
 
-proc undoFileName*(fileNum: int32): string =
+proc blockFileName*(fileNum: int32): string {.raises: [].} =
+  ## Generate block file name: blk00000.dat, blk00001.dat, etc.
+  BlockFilePrefix & padFileNum(fileNum) & BlockFileSuffix
+
+proc undoFileName*(fileNum: int32): string {.raises: [].} =
   ## Generate undo file name: rev00000.dat, rev00001.dat, etc.
-  fmt"{UndoFilePrefix}{fileNum:05d}{BlockFileSuffix}"
+  UndoFilePrefix & padFileNum(fileNum) & BlockFileSuffix
 
 proc blockFilePath*(bfm: BlockFileManager, fileNum: int32): string =
   bfm.dataDir / blockFileName(fileNum)
@@ -224,25 +248,35 @@ proc getFileSize*(bfm: BlockFileManager, fileNum: int32): int64 =
   else:
     0
 
+proc closeWriteHandleLocked(bfm: BlockFileManager) =
+  if bfm.writeFileOpen:
+    try:
+      flushFile(bfm.writeFile)
+      close(bfm.writeFile)
+    except IOError:
+      discard
+    bfm.writeFileOpen = false
+    bfm.writeFileNum = -1
+
 proc preallocateFile*(bfm: BlockFileManager, fileNum: int32, targetSize: int) =
-  ## Pre-allocate file space in chunks for better disk performance
-  ## This helps reduce fragmentation during IBD
-  let path = bfm.blockFilePath(fileNum)
-  let currentSize = if fileExists(path): getFileSize(path).int else: 0
-
-  if targetSize > currentSize:
-    # Calculate how many chunks we need
-    let currentChunks = (currentSize + BlockfileChunkSize - 1) div BlockfileChunkSize
-    let targetChunks = (targetSize + BlockfileChunkSize - 1) div BlockfileChunkSize
-
-    if targetChunks > currentChunks:
-      let newSize = targetChunks * BlockfileChunkSize
-      # Open file and seek to extend
-      let fs = newFileStream(path, fmReadWriteExisting)
-      if fs != nil:
-        fs.setPosition(newSize - 1)
-        fs.write(char(0))
-        fs.close()
+  ## Pre-allocate file extents in 16 MiB chunks without advancing st_size
+  ## (`FALLOC_FL_KEEP_SIZE`), so `getFileSize` always reflects exact written bytes.
+  when defined(linux):
+    let path = bfm.blockFilePath(fileNum)
+    if not fileExists(path):
+      return
+    let currentSize = getFileSize(path).int
+    if targetSize > currentSize:
+      let currentChunks = (currentSize + BlockfileChunkSize - 1) div BlockfileChunkSize
+      let targetChunks = (targetSize + BlockfileChunkSize - 1) div BlockfileChunkSize
+      if targetChunks > currentChunks:
+        let newSize = Off(targetChunks * BlockfileChunkSize)
+        var f: File
+        if open(f, path, fmReadWriteExisting):
+          defer: close(f)
+          discard c_fallocate(getFileHandle(f), FALLOC_FL_KEEP_SIZE, Off(0), newSize)
+  else:
+    discard
 
 # ============================================================================
 # BlockFileManager initialization
@@ -256,8 +290,15 @@ proc newBlockFileManager*(dataDir: string, params: ConsensusParams, db: Database
     currentFileSize: 0,
     fileInfos: @[],
     params: params,
-    db: db
+    db: db,
+    maxBlockfileSize: MaxBlockfileSize,
+    writeFileOpen: false,
+    writeFileNum: -1,
+    stagedEntries: initTable[BlockHash, BlockIndexEntry](),
+    dirtyFileInfos: initTable[int32, BlockFileInfo](),
+    dirtyLastFileNum: false
   )
+  initLock(result.ioLock)
   createDir(result.dataDir)
 
   # Load last block file number from DB if available
@@ -268,31 +309,79 @@ proc newBlockFileManager*(dataDir: string, params: ConsensusParams, db: Database
       result.currentFileNum = r.readInt32LE()
       result.currentFileSize = int32(result.getFileSize(result.currentFileNum))
 
+proc syncActiveFile*(bfm: BlockFileManager) =
+  ## Flush and fsync the active blk*.dat file descriptor so block bodies are
+  ## durable on disk before a checkpoint/tip WriteBatch commits.
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    if bfm.writeFileOpen:
+      try:
+        flushFile(bfm.writeFile)
+        discard posix.fsync(getFileHandle(bfm.writeFile))
+      except IOError:
+        discard
+
+proc closeFileHandleForPrune*(bfm: BlockFileManager, fileNum: int32) =
+  ## Close cached write handle if it points at `fileNum` prior to unlinking.
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    if bfm.writeFileOpen and bfm.writeFileNum == fileNum:
+      closeWriteHandleLocked(bfm)
+
 proc close*(bfm: BlockFileManager) =
-  ## Close the block file manager (save state to DB)
-  if bfm.db != nil:
-    var w = BinaryWriter()
-    w.writeInt32LE(bfm.currentFileNum)
-    bfm.db.put(cfMeta, lastBlockFileKey(), w.data)
+  ## Close the block file manager (flush file handle and save state to DB)
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    closeWriteHandleLocked(bfm)
+    if bfm.db != nil:
+      var w = BinaryWriter()
+      w.writeInt32LE(bfm.currentFileNum)
+      bfm.db.put(cfMeta, lastBlockFileKey(), w.data)
 
 # ============================================================================
 # Block file info management
 # ============================================================================
 
-proc loadFileInfo*(bfm: BlockFileManager, fileNum: int32): Option[BlockFileInfo] =
-  ## Load file info from database
+proc loadFileInfoLocked(bfm: BlockFileManager, fileNum: int32): Option[BlockFileInfo] =
+  if fileNum in bfm.dirtyFileInfos:
+    return some(bfm.dirtyFileInfos[fileNum])
   if bfm.db == nil:
     return none(BlockFileInfo)
-
   let data = bfm.db.get(cfMeta, blockFileInfoKey(fileNum))
   if data.isSome:
     return some(deserializeBlockFileInfo(data.get()))
   none(BlockFileInfo)
 
+proc loadFileInfo*(bfm: BlockFileManager, fileNum: int32): Option[BlockFileInfo] =
+  ## Load file info from staged overlay or database
+  if bfm == nil:
+    return none(BlockFileInfo)
+  withLock bfm.ioLock:
+    result = bfm.loadFileInfoLocked(fileNum)
+
 proc saveFileInfo*(bfm: BlockFileManager, fileNum: int32, info: BlockFileInfo) =
   ## Save file info to database
-  if bfm.db != nil:
-    bfm.db.put(cfMeta, blockFileInfoKey(fileNum), serializeBlockFileInfo(info))
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    bfm.dirtyFileInfos.del(fileNum)
+    if bfm.db != nil:
+      bfm.db.put(cfMeta, blockFileInfoKey(fileNum), serializeBlockFileInfo(info))
+
+proc accumFileInfo(info: var BlockFileInfo, height: uint32, timestamp: uint64, blockSize: uint32) =
+  inc info.nBlocks
+  info.nSize += blockSize + uint32(StorageHeaderBytes)
+  if height < info.nHeightFirst:
+    info.nHeightFirst = height
+  if height > info.nHeightLast:
+    info.nHeightLast = height
+  if timestamp < info.nTimeFirst:
+    info.nTimeFirst = timestamp
+  if timestamp > info.nTimeLast:
+    info.nTimeLast = timestamp
 
 proc updateFileInfo*(bfm: BlockFileManager, fileNum: int32, height: uint32, timestamp: uint64, blockSize: uint32) =
   ## Update file info after adding a block
@@ -304,60 +393,111 @@ proc updateFileInfo*(bfm: BlockFileManager, fileNum: int32, height: uint32, time
     nTimeFirst: high(uint64),
     nTimeLast: 0
   ))
-
-  inc info.nBlocks
-  info.nSize += blockSize + uint32(StorageHeaderBytes)
-
-  if height < info.nHeightFirst:
-    info.nHeightFirst = height
-  if height > info.nHeightLast:
-    info.nHeightLast = height
-  if timestamp < info.nTimeFirst:
-    info.nTimeFirst = timestamp
-  if timestamp > info.nTimeLast:
-    info.nTimeLast = timestamp
-
+  accumFileInfo(info, height, timestamp, blockSize)
   bfm.saveFileInfo(fileNum, info)
 
 # ============================================================================
 # Find position for new block
 # ============================================================================
 
-proc findNextBlockPos*(bfm: BlockFileManager, blockSize: int): BlockFilePos =
-  ## Find position for a new block, possibly opening a new file
-  ## Returns position where block data will start (after header)
-
+proc findNextBlockPosLocked(bfm: BlockFileManager, blockSize: int, staged: bool): BlockFilePos =
   let totalSize = blockSize + StorageHeaderBytes
+  let maxSize = if bfm.maxBlockfileSize > 0: bfm.maxBlockfileSize else: MaxBlockfileSize
   let currentSize = bfm.getFileSize(bfm.currentFileNum).int
 
-  # Check if current file would exceed max size
-  if currentSize + totalSize > MaxBlockfileSize:
-    # Move to next file
+  if currentSize > 0 and currentSize + totalSize > maxSize:
+    closeWriteHandleLocked(bfm)
     inc bfm.currentFileNum
     bfm.currentFileSize = 0
-
-    # Save updated file number to DB
-    if bfm.db != nil:
+    if staged:
+      bfm.dirtyLastFileNum = true
+    elif bfm.db != nil:
       var w = BinaryWriter()
       w.writeInt32LE(bfm.currentFileNum)
       bfm.db.put(cfMeta, lastBlockFileKey(), w.data)
 
-  # Get current file size
   let fileSize = bfm.getFileSize(bfm.currentFileNum).int
-
-  # Pre-allocate if needed
   let neededSize = fileSize + totalSize
   bfm.preallocateFile(bfm.currentFileNum, neededSize)
 
-  # Return position (data starts after header)
   result = BlockFilePos(
     fileNum: bfm.currentFileNum,
     dataPos: int32(fileSize + StorageHeaderBytes)
   )
 
+proc findNextBlockPos*(bfm: BlockFileManager, blockSize: int): BlockFilePos =
+  ## Find position for a new block, possibly opening a new file
+  ## Returns position where block data will start (after header)
+  withLock bfm.ioLock:
+    result = bfm.findNextBlockPosLocked(blockSize, staged = false)
+
 # ============================================================================
 # Write block to disk
 # ============================================================================
+
+proc saveBlockToDiskImpl(bfm: BlockFileManager, blk: Block, height: int32,
+                         staged: bool): tuple[pos: BlockFilePos, ok: bool] =
+  let blockData = serialize(blk)
+  let blockSize = blockData.len
+
+  if blockSize > MaxBlockSerializedSize:
+    return (nullPos(), false)
+
+  withLock bfm.ioLock:
+    let pos = bfm.findNextBlockPosLocked(blockSize, staged = staged)
+    let path = bfm.blockFilePath(pos.fileNum)
+    createDir(bfm.dataDir)
+
+    if not bfm.writeFileOpen or bfm.writeFileNum != pos.fileNum:
+      closeWriteHandleLocked(bfm)
+      let mode = if fileExists(path): fmReadWriteExisting else: fmReadWrite
+      if not open(bfm.writeFile, path, mode):
+        return (nullPos(), false)
+      bfm.writeFileOpen = true
+      bfm.writeFileNum = pos.fileNum
+
+    let headerPos = pos.dataPos - int32(StorageHeaderBytes)
+    try:
+      setFilePos(bfm.writeFile, int64(headerPos))
+      var hdr: array[StorageHeaderBytes, byte]
+      for i in 0 ..< 4:
+        hdr[i] = bfm.params.networkMagic[i]
+      let size = uint32(blockSize)
+      hdr[4] = byte(size and 0xFF)
+      hdr[5] = byte((size shr 8) and 0xFF)
+      hdr[6] = byte((size shr 16) and 0xFF)
+      hdr[7] = byte((size shr 24) and 0xFF)
+
+      if writeBuffer(bfm.writeFile, addr hdr[0], StorageHeaderBytes) != StorageHeaderBytes:
+        closeWriteHandleLocked(bfm)
+        return (nullPos(), false)
+      if blockSize > 0 and writeBuffer(bfm.writeFile, unsafeAddr blockData[0], blockSize) != blockSize:
+        closeWriteHandleLocked(bfm)
+        return (nullPos(), false)
+      flushFile(bfm.writeFile)
+    except IOError:
+      closeWriteHandleLocked(bfm)
+      return (nullPos(), false)
+
+    var info = bfm.loadFileInfoLocked(pos.fileNum).get(BlockFileInfo(
+      nBlocks: 0,
+      nSize: 0,
+      nHeightFirst: high(uint32),
+      nHeightLast: 0,
+      nTimeFirst: high(uint64),
+      nTimeLast: 0
+    ))
+    accumFileInfo(info, uint32(max(0'i32, height)), blk.header.timestamp.uint64, uint32(blockSize))
+    if staged:
+      bfm.dirtyFileInfos[pos.fileNum] = info
+      bfm.dirtyLastFileNum = true
+    else:
+      bfm.dirtyFileInfos.del(pos.fileNum)
+      if bfm.db != nil:
+        bfm.db.put(cfMeta, blockFileInfoKey(pos.fileNum), serializeBlockFileInfo(info))
+
+    bfm.currentFileSize = headerPos + int32(StorageHeaderBytes + blockSize)
+    return (pos, true)
 
 proc saveBlockToDisk*(bfm: BlockFileManager, blk: Block, height: int32): tuple[pos: BlockFilePos, ok: bool] =
   ## Write a block to disk in flat file format
@@ -365,51 +505,7 @@ proc saveBlockToDisk*(bfm: BlockFileManager, blk: Block, height: int32): tuple[p
   ##
   ## File format per block:
   ##   [magic: 4 bytes] [size: 4 bytes LE] [block data: variable]
-
-  # Serialize the block
-  let blockData = serialize(blk)
-  let blockSize = blockData.len
-
-  if blockSize > MaxBlockSerializedSize:
-    return (nullPos(), false)
-
-  # Find position
-  let pos = bfm.findNextBlockPos(blockSize)
-
-  # Open file for writing
-  let fs = bfm.openBlockFile(pos.fileNum, forWrite = true)
-  if fs == nil:
-    return (nullPos(), false)
-
-  defer: fs.close()
-
-  # Seek to write position (header position = dataPos - StorageHeaderBytes)
-  let headerPos = pos.dataPos - int32(StorageHeaderBytes)
-  fs.setPosition(headerPos.int)
-
-  # Write header: magic + size
-  for b in bfm.params.networkMagic:
-    fs.write(char(b))
-
-  let size = uint32(blockSize)
-  fs.write(char(size and 0xFF))
-  fs.write(char((size shr 8) and 0xFF))
-  fs.write(char((size shr 16) and 0xFF))
-  fs.write(char((size shr 24) and 0xFF))
-
-  # Write block data
-  for b in blockData:
-    fs.write(char(b))
-
-  fs.flush()
-
-  # Update file info
-  bfm.updateFileInfo(pos.fileNum, uint32(height), blk.header.timestamp.uint64, uint32(blockSize))
-
-  # Update current file size
-  bfm.currentFileSize = int32(bfm.getFileSize(pos.fileNum))
-
-  result = (pos, true)
+  bfm.saveBlockToDiskImpl(blk, height, staged = false)
 
 # ============================================================================
 # Read block from disk
@@ -418,52 +514,57 @@ proc saveBlockToDisk*(bfm: BlockFileManager, blk: Block, height: int32): tuple[p
 proc readBlockFromDisk*(bfm: BlockFileManager, pos: BlockFilePos): tuple[blk: Block, ok: bool] =
   ## Read a block from disk at the given position
   ## Validates magic number and size before reading
-
-  if pos.isNull:
+  if bfm == nil or pos.isNull:
     return (Block(), false)
 
-  let fs = bfm.openBlockFile(pos.fileNum, forWrite = false)
-  if fs == nil:
-    return (Block(), false)
-
-  defer: fs.close()
-
-  # Seek to header position
   let headerPos = pos.dataPos - int32(StorageHeaderBytes)
   if headerPos < 0:
     return (Block(), false)
 
-  fs.setPosition(headerPos.int)
+  let path = bfm.blockFilePath(pos.fileNum)
+  if not fileExists(path):
+    return (Block(), false)
 
-  # Read and verify magic
+  var f: File
+  if not open(f, path, fmRead):
+    return (Block(), false)
+  defer: close(f)
+
+  var hdr: array[StorageHeaderBytes, byte]
+  try:
+    setFilePos(f, int64(headerPos))
+    if readBuffer(f, addr hdr[0], StorageHeaderBytes) != StorageHeaderBytes:
+      return (Block(), false)
+  except IOError:
+    return (Block(), false)
+
   var magic: array[4, byte]
   for i in 0 ..< 4:
-    magic[i] = byte(fs.readChar())
-
+    magic[i] = hdr[i]
   if magic != bfm.params.networkMagic:
     return (Block(), false)
 
-  # Read size
-  var size: uint32
-  size = uint32(byte(fs.readChar()))
-  size = size or (uint32(byte(fs.readChar())) shl 8)
-  size = size or (uint32(byte(fs.readChar())) shl 16)
-  size = size or (uint32(byte(fs.readChar())) shl 24)
+  let size = uint32(hdr[4]) or
+             (uint32(hdr[5]) shl 8) or
+             (uint32(hdr[6]) shl 16) or
+             (uint32(hdr[7]) shl 24)
 
-  # Validate size
-  if size > uint32(MaxBlockSerializedSize):
+  if size == 0 or size > uint32(MaxBlockSerializedSize):
     return (Block(), false)
 
-  # Read block data
-  var blockData = newSeq[byte](size)
-  for i in 0 ..< int(size):
-    blockData[i] = byte(fs.readChar())
+  var blockData = newSeq[byte](int(size))
+  try:
+    if readBuffer(f, addr blockData[0], int(size)) != int(size):
+      return (Block(), false)
+  except IOError:
+    return (Block(), false)
 
-  # Deserialize block
   try:
     let blk = deserializeBlock(blockData)
     result = (blk, true)
-  except:
+  except CatchableError:
+    result = (Block(), false)
+  except Exception:
     result = (Block(), false)
 
 proc readBlockFromDisk*(bfm: BlockFileManager, pos: BlockFilePos, expectedHash: BlockHash): tuple[blk: Block, ok: bool] =
@@ -487,11 +588,20 @@ proc readBlockFromDisk*(bfm: BlockFileManager, pos: BlockFilePos, expectedHash: 
 
 proc putBlockIndex*(bfm: BlockFileManager, hash: BlockHash, entry: BlockIndexEntry) =
   ## Store block index entry in database
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    bfm.stagedEntries.del(hash)
   if bfm.db != nil:
     bfm.db.put(cfBlockIndex, blockIndexKey(hash), serializeBlockIndexEntry(entry))
 
 proc getBlockIndex*(bfm: BlockFileManager, hash: BlockHash): Option[BlockIndexEntry] =
-  ## Get block index entry from database
+  ## Get block index entry from staged IBD overlay or database
+  if bfm == nil:
+    return none(BlockIndexEntry)
+  withLock bfm.ioLock:
+    if hash in bfm.stagedEntries:
+      return some(bfm.stagedEntries[hash])
   if bfm.db == nil:
     return none(BlockIndexEntry)
 
@@ -500,34 +610,147 @@ proc getBlockIndex*(bfm: BlockFileManager, hash: BlockHash): Option[BlockIndexEn
     return some(deserializeBlockIndexEntry(data.get()))
   none(BlockIndexEntry)
 
-proc hasBlockOnDisk*(bfm: BlockFileManager, hash: BlockHash): bool =
-  ## Check if block data exists on disk
-  let entry = bfm.getBlockIndex(hash)
-  if entry.isNone:
+proc hasValidBlockAtPos*(bfm: BlockFileManager, pos: BlockFilePos,
+                         expectedHash: BlockHash): bool {.gcsafe, raises: [].} =
+  ## Verify `blk<fileNum>.dat` holds a complete framed block at `pos.dataPos`
+  ## whose 80-byte header hashes to `expectedHash`. Prevents foreign or
+  ## truncated `FlatFilePos` coordinates from reporting `hasBlockBody == true`.
+  if bfm == nil or pos.fileNum < 0 or pos.dataPos < int32(StorageHeaderBytes):
     return false
-  (entry.get().status and BlockHaveData) != 0
+  let headerPos = int64(pos.dataPos) - int64(StorageHeaderBytes)
+  {.cast(gcsafe).}:
+    try:
+      let path = bfm.blockFilePath(pos.fileNum)
+      if not fileExists(path):
+        return false
+      var f: File
+      if not open(f, path, fmRead):
+        return false
+      defer: close(f)
+      let fsize = getFileSize(f)
+      if fsize < int64(pos.dataPos) + 80:
+        return false
+      var buf: array[StorageHeaderBytes + 80, byte]
+      setFilePos(f, headerPos)
+      if readBuffer(f, addr buf[0], buf.len) != buf.len:
+        return false
+      var magic: array[4, byte]
+      for i in 0 ..< 4:
+        magic[i] = buf[i]
+      if magic != bfm.params.networkMagic:
+        return false
+      let size = uint32(buf[4]) or
+                 (uint32(buf[5]) shl 8) or
+                 (uint32(buf[6]) shl 16) or
+                 (uint32(buf[7]) shl 24)
+      if size < 80 or size > uint32(MaxBlockSerializedSize):
+        return false
+      if int64(pos.dataPos) + int64(size) > fsize:
+        return false
+      let hdrHash = BlockHash(doubleSha256(buf[StorageHeaderBytes ..< StorageHeaderBytes + 80]))
+      result = (hdrHash == expectedHash)
+    except CatchableError:
+      result = false
+    except Exception:
+      result = false
+
+proc hasBlockOnDisk*(bfm: BlockFileManager, hash: BlockHash): bool {.gcsafe, raises: [].} =
+  ## Check if block data exists on disk
+  if bfm == nil:
+    return false
+  try:
+    let entry = bfm.getBlockIndex(hash)
+    if entry.isNone:
+      return false
+    let e = entry.get()
+    if (e.status and BlockHaveData) == 0:
+      return false
+    if e.fileNum < 0 or e.dataPos < StorageHeaderBytes:
+      return false
+    bfm.hasValidBlockAtPos(BlockFilePos(fileNum: e.fileNum, dataPos: e.dataPos), hash)
+  except CatchableError:
+    false
+  except Exception:
+    false
+
+proc clearBlockBodyIndex*(bfm: BlockFileManager, hash: BlockHash,
+                          batch: WriteBatch = nil) =
+  ## Clear `BlockHaveData` and file coordinates for `hash` (used by pruning
+  ## and `deleteBlockBody` hole-injection tests).
+  if bfm == nil:
+    return
+  let entryOpt = bfm.getBlockIndex(hash)
+  withLock bfm.ioLock:
+    bfm.stagedEntries.del(hash)
+  if entryOpt.isSome:
+    var entry = entryOpt.get()
+    entry.status = entry.status and (not BlockHaveData)
+    entry.status = entry.status and (not BlockHaveUndo)
+    entry.fileNum = -1
+    entry.dataPos = -1
+    entry.undoPos = -1
+    if batch != nil:
+      batch.put(cfBlockIndex, blockIndexKey(hash), serializeBlockIndexEntry(entry))
+    elif bfm.db != nil:
+      bfm.db.put(cfBlockIndex, blockIndexKey(hash), serializeBlockIndexEntry(entry))
+
+proc stageMetaToBatch*(bfm: BlockFileManager, batch: WriteBatch) =
+  ## Ensure active `blk*.dat` bytes are fsynced on disk, then stage accumulated
+  ## `BlockFileInfo` and `lastBlockFileKey` updates into `batch` so they commit
+  ## atomically with `cfBlockIndex` and `cfMeta` tip pointers.
+  if bfm == nil or batch == nil:
+    return
+  bfm.syncActiveFile()
+  withLock bfm.ioLock:
+    for fileNum, info in bfm.dirtyFileInfos:
+      batch.put(cfMeta, blockFileInfoKey(fileNum), serializeBlockFileInfo(info))
+    if bfm.dirtyLastFileNum or bfm.dirtyFileInfos.len > 0:
+      var w = BinaryWriter()
+      w.writeInt32LE(bfm.currentFileNum)
+      batch.put(cfMeta, lastBlockFileKey(), w.data)
+
+proc clearStagedAfterCommit*(bfm: BlockFileManager) =
+  ## Clear in-memory staged index/fileInfo overlays once `batch` has committed.
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    bfm.stagedEntries.clear()
+    bfm.dirtyFileInfos.clear()
+    bfm.dirtyLastFileNum = false
+
+proc discardStagedBlock*(bfm: BlockFileManager, hash: BlockHash) =
+  ## Drop an uncommitted staged entry when a single-block batch fails to commit.
+  if bfm == nil:
+    return
+  withLock bfm.ioLock:
+    bfm.stagedEntries.del(hash)
 
 # ============================================================================
 # High-level block storage API
 # ============================================================================
 
-proc storeBlock*(bfm: BlockFileManager, blk: Block, height: int32): Option[BlockFilePos] =
-  ## Store a block and create index entry
-  ## Returns position if successful
+proc storeBlock*(bfm: BlockFileManager, blk: Block, height: int32,
+                 batch: WriteBatch = nil): Option[BlockFilePos] =
+  ## Store a block once in flat `blk*.dat` files and record its index entry.
+  ## When `batch != nil`, index/metadata writes are staged into `batch` (and
+  ## shadowed in memory so reads succeed before `batch` commits).
+  if bfm == nil:
+    return none(BlockFilePos)
   let headerBytes = serialize(blk.header)
   let hash = BlockHash(doubleSha256(headerBytes))
 
-  # Check if already stored
+  # Check if already stored on disk
   let existing = bfm.getBlockIndex(hash)
-  if existing.isSome and (existing.get().status and BlockHaveData) != 0:
-    # Already have this block
+  if existing.isSome and (existing.get().status and BlockHaveData) != 0 and
+     existing.get().fileNum >= 0 and existing.get().dataPos >= StorageHeaderBytes and
+     fileExists(bfm.blockFilePath(existing.get().fileNum)):
     return some(BlockFilePos(
       fileNum: existing.get().fileNum,
       dataPos: existing.get().dataPos
     ))
 
   # Save to disk
-  let (pos, ok) = bfm.saveBlockToDisk(blk, height)
+  let (pos, ok) = bfm.saveBlockToDiskImpl(blk, height, staged = (batch != nil))
   if not ok:
     return none(BlockFilePos)
 
@@ -540,7 +763,12 @@ proc storeBlock*(bfm: BlockFileManager, blk: Block, height: int32): Option[Block
     nTx: uint32(blk.txs.len),
     status: BlockHaveData
   )
-  bfm.putBlockIndex(hash, entry)
+  if batch != nil:
+    withLock bfm.ioLock:
+      bfm.stagedEntries[hash] = entry
+    batch.put(cfBlockIndex, blockIndexKey(hash), serializeBlockIndexEntry(entry))
+  else:
+    bfm.putBlockIndex(hash, entry)
 
   some(pos)
 
@@ -631,14 +859,22 @@ proc setPruneTarget*(bfm: BlockFileManager, target: uint64) =
     bfm.pruneMode = false
 
 proc maxBlockfileNum*(bfm: BlockFileManager): int32 =
-  ## Get the highest block file number
-  bfm.currentFileNum
+  ## Get the highest block file number (honouring DB state shared across instances)
+  result = bfm.currentFileNum
+  if bfm != nil and bfm.db != nil:
+    let lastFileData = bfm.db.get(cfMeta, lastBlockFileKey())
+    if lastFileData.isSome and lastFileData.get().len >= 4:
+      var r = BinaryReader(data: lastFileData.get(), pos: 0)
+      let persisted = r.readInt32LE()
+      if persisted > result:
+        result = persisted
 
 proc calculateCurrentUsage*(bfm: BlockFileManager): uint64 =
   ## Calculate total disk usage for block and undo files
   ## Reference: Bitcoin Core BlockManager::CalculateCurrentUsage
   var total: uint64 = 0
-  for fileNum in 0 .. bfm.currentFileNum:
+  let maxFile = bfm.maxBlockfileNum()
+  for fileNum in 0 .. maxFile:
     let infoOpt = bfm.loadFileInfo(fileNum)
     if infoOpt.isSome:
       let info = infoOpt.get()
