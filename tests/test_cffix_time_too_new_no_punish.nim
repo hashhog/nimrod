@@ -160,6 +160,7 @@ suite "time-too-new header: dropped, peer not punished (Core BLOCK_TIME_FUTURE)"
     let (valid, error) = validateHeader(hdr, f.sm.headerChain, 301, f.params,
                                         minPowChecked = true)
     check not valid
+    check HeaderErrTimeTooNew == "time-too-new"
     check error == "time-too-new"
     when declared(isNoPunishHeaderError):
       check isNoPunishHeaderError(error)
@@ -213,5 +214,31 @@ suite "time-too-new header: dropped, peer not punished (Core BLOCK_TIME_FUTURE)"
     let hdr = f.tipExtension(f.chainA[0].timestamp)
     waitFor f.sm.handleHeaders(f.peer, @[hdr])
     check f.sm.headerChain.tipHeight == 300
+    check f.peer.shouldDisconnect
+    check f.pm.isBanned(f.peer.address)
+
+  test "time-too-new precedes bad-version on a future-dated version-1 header":
+    ## Core ContextualCheckBlockHeader checks time-too-new (validation.cpp:4108)
+    ## before bad-version (:4113); checkHeaderContext (#85) preserves that order
+    ## and validateHeader maps hcoTimeTooNew to HeaderErrTimeTooNew ("time-too-new")
+    ## so handleHeaders drops the header without punishing the peer.
+    var f = setup300("203.0.113.88")
+    let hdr = f.tipExtension(nowPlus(TooNew), version = 1)
+    let (valid, error) = validateHeader(hdr, f.sm.headerChain, 301, f.params,
+                                        minPowChecked = true)
+    check not valid
+    check error == "time-too-new"
+    waitFor f.sm.handleHeaders(f.peer, @[hdr])
+    check f.sm.headerChain.tipHeight == 300
+    check not f.sm.headerChain.hasHeader(hashOf(hdr))
+    check not f.peer.shouldDisconnect
+    check not f.pm.isBanned(f.peer.address)
+
+  test "control: an obsolete-version header (bad-version) from checkHeaderContext is still punished":
+    var f = setup300("203.0.113.89")
+    let hdr = f.tipExtension(f.chainA[^1].timestamp + 600, version = 1)
+    waitFor f.sm.handleHeaders(f.peer, @[hdr])
+    check f.sm.headerChain.tipHeight == 300
+    check not f.sm.headerChain.hasHeader(hashOf(hdr))
     check f.peer.shouldDisconnect
     check f.pm.isBanned(f.peer.address)
