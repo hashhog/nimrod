@@ -311,6 +311,7 @@ const IncludedTests = [
   "test_truc",
   "test_txindex",
   "test_txoutset_snapshot_walk",
+  "test_dumptxoutset_rollback_race",
   "test_txospenderindex",
   "test_undo",
   "test_utxo_cache",
