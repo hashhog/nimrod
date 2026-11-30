@@ -62,6 +62,11 @@ type
                             ## pool-wide insertion order (Mempool.nextGraphIndex).
                             ## Core's trim breaks feerate ties by GraphIndex
                             ## order (trimReorgClusters).
+    entrySequence*: uint64  ## Core CTxMemPoolEntry::entry_sequence: the pool's
+                            ## sequence number when the entry was added (0 for
+                            ## a bypassLimits re-add from a reorg).  getdata
+                            ## serves the tx to a peer only when this is below
+                            ## that peer's last tx-inv sequence (infoForRelay).
 
   ## Optional caller-supplied knobs for acceptTransaction.  Mirrors a subset of
   ## Bitcoin Core's `ATMPArgs` (validation.cpp:594-) — only the parts that are
@@ -160,6 +165,11 @@ type
     ## m_entries (txgraph.cpp AddTransaction), so its GraphIndex follows
     ## insertion order until removals are compacted away.
     nextGraphIndex: uint64
+    ## Core CTxMemPool::m_sequence_number (starts at 1): stamped on every new
+    ## entry and copied into a peer's lastInvSequence whenever we send that
+    ## peer a tx inv, so getdata can tell "in the pool before the last inv to
+    ## you" from "added since" (Core FindTxForGetData / info_for_relay).
+    sequenceNumber: uint64
 
 const
   ## Core MAX_DISCONNECTED_TX_POOL_BYTES (kernel/disconnected_transactions.h).
@@ -328,7 +338,8 @@ proc newMempool*(chainState: ChainState, params: ConsensusParams,
     lastRollingFeeUpdate: mempoolUnixTime(),
     incrementalRelayFeeRate: incrementalRelayFeeRate,
     expiryHours: expiryHours,
-    feeDeltas: initTable[TxId, int64]()
+    feeDeltas: initTable[TxId, int64](),
+    sequenceNumber: 1
   )
   # Keep the pool consistent with the chain from inside every connect /
   # disconnect / reorg (Core ConnectTip / DisconnectTip /
@@ -359,6 +370,22 @@ proc get*(mp: Mempool, txid: TxId): Option[MempoolEntry] =
   else:
     none(MempoolEntry)
 
+proc getSequence*(mp: Mempool): uint64 =
+  ## Core CTxMemPool::GetSequence: the sequence number the next entry gets.
+  ## Every entry already in the pool has a smaller one.
+  mp.sequenceNumber
+
+proc infoForRelay*(mp: Mempool, txid: TxId,
+                   lastInvSequence: uint64): Option[MempoolEntry] =
+  ## Core CTxMemPool::info_for_relay (txmempool.h:529): the entry only if it
+  ## entered the pool before the last tx inv sent to the requesting peer
+  ## (entry_sequence < last_sequence).  A tx added after that inv was never
+  ## announced to the peer and is not served to it.
+  if txid in mp.entries and mp.entries[txid].entrySequence < lastInvSequence:
+    some(mp.entries[txid])
+  else:
+    none(MempoolEntry)
+
 proc containsWtxid*(mp: Mempool, wtxid: TxId): bool =
   ## BIP-339: is a transaction with this wtxid in the mempool?
   ## For non-segwit txs wtxid == txid, so `byWtxid` covers both namespaces.
@@ -374,6 +401,14 @@ proc getByWtxid*(mp: Mempool, wtxid: TxId): Option[MempoolEntry] =
     some(mp.entries[txidOpt])
   else:
     none(MempoolEntry)
+
+proc infoForRelayByWtxid*(mp: Mempool, wtxid: TxId,
+                          lastInvSequence: uint64): Option[MempoolEntry] =
+  ## infoForRelay for a MSG_WTX getdata: resolve the wtxid, then apply the
+  ## same entered-before-the-last-inv gate.
+  let e = mp.getByWtxid(wtxid)
+  if e.isSome and e.get().entrySequence < lastInvSequence: e
+  else: none(MempoolEntry)
 
 proc getTransaction*(mp: Mempool, txid: TxId): Option[Transaction] =
   if txid in mp.entries:
@@ -941,6 +976,13 @@ proc calculateAncestorStats*(mp: Mempool, tx: Transaction, selfVsize: int): (int
 
   (len(ancestors) + 1, totalVsize)  # +1 for self
 
+# Test hook: entries examined while expanding a descendant set, by
+# calculateDescendants (one per pool entry scanned) and descendantsBySpend (one
+# per descendant popped).  tests/test_cffix_rbf_descendants_index.nim reads it to
+# prove the RBF conflict expansion does not scale with unrelated pool entries.
+# A thread-local int: no locking, nothing reads it outside tests.
+var mempoolScanSteps* {.threadvar.}: int
+
 # Calculate descendant set for a transaction (BFS through children)
 proc calculateDescendants*(mp: Mempool, txid: TxId): HashSet[TxId] =
   ## Return the set of all descendant txids in the mempool (not including self)
@@ -949,6 +991,7 @@ proc calculateDescendants*(mp: Mempool, txid: TxId): HashSet[TxId] =
 
   # Find immediate children (transactions that spend outputs of this tx)
   for otherTxid, entry in mp.entries:
+    inc mempoolScanSteps
     for input in entry.tx.inputs:
       if input.prevOut.txid == txid:
         toVisit.add(otherTxid)
@@ -963,6 +1006,7 @@ proc calculateDescendants*(mp: Mempool, txid: TxId): HashSet[TxId] =
 
     # Add grandchildren
     for otherTxid, entry in mp.entries:
+      inc mempoolScanSteps
       for input in entry.tx.inputs:
         if input.prevOut.txid == childTxid and otherTxid notin visited:
           toVisit.add(otherTxid)
@@ -1244,8 +1288,11 @@ proc standardScriptVerifyFlags*(consensusFlags: set[ScriptFlags]): set[ScriptFla
   result.incl(sfLowS)
   result.incl(sfDiscourageUpgradableWitnessProgram)
   result.incl(sfWitnessPubkeyType)
-  # sfConstScriptCode — not modelled separately in nimrod interpreter (treated
-  # as mandatory under BIP-143).
+  # SCRIPT_VERIFY_CONST_SCRIPTCODE (policy only): in BASE script it rejects
+  # any OP_CODESEPARATOR, even unexecuted, and a signature that
+  # FindAndDelete finds in the scriptCode (interpreter.cpp:474-476, :330-332,
+  # :1146-1148).
+  result.incl(sfConstScriptCode)
   result.incl(sfDiscourageUpgradableTaprootVersion)
   result.incl(sfDiscourageOpSuccess)
   result.incl(sfDiscourageUpgradablePubkeyType)
@@ -1710,6 +1757,9 @@ proc acceptTransactionWithArgs*(mp: Mempool, tx: Transaction,
         let parentOutput = parentEntry.tx.outputs[input.prevOut.vout]
         allSpks[inputIdx] = parentOutput.scriptPubKey
         allAmounts[inputIdx] = parentOutput.value
+    # Core PrecomputedTransactionData (ws.m_precomputed_txdata): the
+    # whole-tx sighash digests are hashed once here, not once per signature.
+    var txdata = initPrecomputedTxData(tx, allAmounts, allSpks)
     for inputIdx, input in tx.inputs:
       let scriptPubKey = allSpks[inputIdx]
       let amount = allAmounts[inputIdx]
@@ -1718,11 +1768,11 @@ proc acceptTransactionWithArgs*(mp: Mempool, tx: Transaction,
         witness = tx.witnesses[inputIdx]
       let verified = verifyScript(
         input.scriptSig, scriptPubKey, tx, inputIdx, amount, flags, witness,
-        allAmounts, allSpks)
+        allAmounts, allSpks, addr txdata)
       if not verified:
         let se = verifyScriptWithError(
           input.scriptSig, scriptPubKey, tx, inputIdx, amount, flags, witness,
-          allAmounts, allSpks)
+          allAmounts, allSpks, addr txdata)
         # Core's ScriptError starts as SCRIPT_ERR_UNKNOWN_ERROR ("unknown
         # error"); keep that if the error-reporting twin disagrees.
         let errText = if se == seOk: "unknown error"
@@ -1794,9 +1844,15 @@ proc acceptTransactionWithArgs*(mp: Mempool, tx: Transaction,
     ancestorCount: ancestorCount,
     ancestorSize: ancestorSize,
     sigopCost: txSigopCost,
-    graphIndex: mp.nextGraphIndex
+    graphIndex: mp.nextGraphIndex,
+    # Core validation.cpp:921-923: entry_sequence is 0 under bypass_limits
+    # (a reorg re-add), so a tx from a disconnected block is servable to any
+    # peer; otherwise the pool's current sequence number.
+    entrySequence: (if args.bypassLimits: 0'u64 else: mp.sequenceNumber)
   )
   inc mp.nextGraphIndex
+  # Core GetAndIncrementSequence (validation.cpp:1312/1418) on every add.
+  inc mp.sequenceNumber
 
   # Usage accounting needs the cluster the new tx joins, measured before and
   # after it is linked in (a child can bridge several clusters on reorg).
@@ -1919,15 +1975,21 @@ proc removeTransaction*(mp: Mempool, txid: TxId, evictEphemeral: bool = true) =
 # kernel/disconnected_transactions.cpp)
 # ----------------------------------------------------------------------------
 
-proc descendantsBySpend(mp: Mempool, txid: TxId, nOutputs: int): seq[TxId] =
+proc descendantsBySpend(mp: Mempool, txid: TxId, nOutputs: int,
+                        seen: var HashSet[TxId]): seq[TxId] =
   ## In-mempool descendants of `txid` (not including it), found through the
   ## spentBy index — O(descendants), unlike calculateDescendants which scans
   ## every entry per step. `txid` itself need not be in the pool (a tx that
   ## was confirmed, or that failed to re-enter after a reorg).
-  var seen = initHashSet[TxId]()
+  ##
+  ## `seen` is shared across calls: a descendant already in it is neither
+  ## returned nor walked again, so expanding several roots whose descendant
+  ## sets overlap visits each tx once (Core CalculateDescendants' setDescendants
+  ## argument, txmempool.cpp).
   var queue: seq[(TxId, int)] = @[(txid, nOutputs)]
   while queue.len > 0:
     let (t, n) = queue.pop()
+    inc mempoolScanSteps
     for v in 0 ..< n:
       let op = OutPoint(txid: t, vout: uint32(v))
       if op in mp.spentBy:
@@ -1936,6 +1998,10 @@ proc descendantsBySpend(mp: Mempool, txid: TxId, nOutputs: int): seq[TxId] =
           seen.incl(child)
           result.add(child)
           queue.add((child, mp.entries[child].tx.outputs.len))
+
+proc descendantsBySpend(mp: Mempool, txid: TxId, nOutputs: int): seq[TxId] =
+  var seen = initHashSet[TxId]()
+  mp.descendantsBySpend(txid, nOutputs, seen)
 
 proc refreshAncestorState(mp: Mempool, txid: TxId) =
   ## Recompute an entry's cached ancestor aggregates after a parent entered or
@@ -2971,14 +3037,25 @@ proc findConflicts*(mp: Mempool, tx: Transaction): HashSet[TxId] =
       result.incl(mp.spentBy[input.prevOut])
 
 proc getAllConflictsWithDescendants*(mp: Mempool, conflicts: HashSet[TxId]): HashSet[TxId] =
-  ## Get all conflicts and their descendants (transactions that would be evicted)
+  ## Get all conflicts and their descendants (transactions that would be evicted).
+  ##
+  ## Core GetEntriesForConflicts (policy/rbf.cpp) calls
+  ## CalculateDescendants(it, all_conflicts) once per direct conflict with ONE
+  ## shared set, walking children through the mempool graph, so the cost is
+  ## O(evicted set).  This runs before the replacement's fee rules and script
+  ## checks, so a full-pool scan per descendant here (the old
+  ## calculateDescendants loop) let an unpaid replacement buy
+  ## conflicts x descendants x pool-size work.  Walk the spentBy index instead,
+  ## sharing `result` as the visited set: a conflict that is already a
+  ## descendant of an earlier one is not walked twice.
   result = initHashSet[TxId]()
   for conflictTxid in conflicts:
+    if conflictTxid in result:
+      continue   # reached as a descendant of an earlier conflict: already walked
     result.incl(conflictTxid)
-    # Add all descendants of this conflict
-    let descendants = mp.calculateDescendants(conflictTxid)
-    for descTxid in descendants:
-      result.incl(descTxid)
+    if conflictTxid in mp.entries:
+      discard mp.descendantsBySpend(conflictTxid,
+                                    mp.entries[conflictTxid].tx.outputs.len, result)
 
 proc calculateConflictFees*(mp: Mempool, allConflicts: HashSet[TxId]): (Satoshi, int) =
   ## Calculate total fee and vsize of all conflicting transactions
@@ -3649,6 +3726,7 @@ proc acceptPackage*(mp: Mempool, txns: seq[Transaction],
             directConflicts.incl(c)
         var replacedIds = initHashSet[TxId]()
         var restoreOnFailure: seq[Transaction]
+        var restoreSeq = initTable[TxId, uint64]()
         var rbfOk = true
         if allowReplacement and directConflicts.len > 0:
           let rbf = mp.packageRbfChecks(subTxns, directConflicts)
@@ -3667,6 +3745,10 @@ proc acceptPackage*(mp: Mempool, txns: seq[Transaction],
                 for a in mp.calculateAncestors(mp.entries[c].tx):
                   watch.incl(a)
             let snapshot = mp.topoOrder(watch)
+            for tx in snapshot:
+              let id = tx.txid()
+              if id in mp.entries:
+                restoreSeq[id] = mp.entries[id].entrySequence
             mp.removeConflicts(replacedIds)
             for tx in snapshot:
               if tx.txid() notin mp.entries:
@@ -3691,6 +3773,12 @@ proc acceptPackage*(mp: Mempool, txns: seq[Transaction],
             mp.removeTransaction(inserted[k])
           for removedTx in restoreOnFailure:
             discard acceptTransactionWithArgs(mp, removedTx, crypto, restoreArgs)
+            # The restore re-adds under bypassLimits (sequence 0); give each
+            # entry back the sequence it had, so the rollback does not make
+            # a tx no peer was told about servable to every peer.
+            let id = removedTx.txid()
+            if id in mp.entries and id in restoreSeq:
+              mp.entries[id].entrySequence = restoreSeq[id]
         else:
           for id in replacedIds:
             result.replaced.add(id)

@@ -67,8 +67,9 @@ type
     maxMempoolMb*: int    ## --maxmempool=<MB>: mempool memory budget in megabytes
                           ## (Core -maxmempool, default 300).
     dbcacheMiB*: int      ## --dbcache=<MiB>: UTXO cache budget in MiB (Core units).
-                          ## 0 = use compiled defaults (2 GiB byte ceiling +
-                          ## 200_000 IBD entry target). PERF-ONLY / consensus-neutral.
+                          ## 0 = flag omitted (use compiled defaults: 2 GiB byte ceiling
+                          ## + 200_000 IBD entry target); explicit values clamp at 4 MiB.
+                          ## PERF-ONLY / consensus-neutral.
     # ---- Operational flags (Bitcoin Core parity) ----
     daemon*: bool         ## --daemon: detach via fork+setsid; suppresses console.
     pidFile*: string      ## --pid=<path>: PID file (default <datadir>/nimrod.pid)
@@ -438,14 +439,15 @@ proc loadConfigFile*(config: var NimrodConfig) =
     of "dbcache":
       try:
         let v = parseInt(value)
-        if v >= 0 and v <= 1048576:
-          config.dbcacheMiB = v
+        if v <= 1048576:
+          let clamped = max(v, MinDbCacheMiB)
+          config.dbcacheMiB = clamped
           # Also size the RocksDB cfUtxo block cache. Without this, --dbcache
           # reached ONLY ChainState's in-memory CoinsViewCache and the RocksDB
           # block cache stayed pinned at the 512 MiB compile-time const — the
           # flag was dead for the storage engine. Quarter of the budget to the
           # block cache, the rest stays with the coins cache.
-          if v > 0: utxoCacheOverrideMiB = max(v div 4, 256)
+          utxoCacheOverrideMiB = max(clamped div 4, 256)
       except ValueError: discard
     of "daemon":
       config.daemon = value.toLowerAscii() in ["1", "true", "yes"]
@@ -598,9 +600,9 @@ Options:
                          is trimmed to this against Core's DynamicMemoryUsage model.
   --fallbackfee=BTC/kvB  Fee rate wallet spends use when fee estimation has no data
                          (default: 0 = disabled; such spends then fail like Core's)
-  --dbcache=N            UTXO cache budget in MiB, Bitcoin Core units (default: 0 =
-                         compiled default ~2 GiB ceiling + 200000 IBD entry target;
-                         only raises the cache, never shrinks below the default)
+  --dbcache=N            UTXO cache budget in MiB, Bitcoin Core units (minimum
+                         4 MiB; values below 4 clamp to 4 MiB; default when
+                         omitted: ~2 GiB ceiling + 200000 IBD entry target)
 
 Operational:
   --daemon               Detach via fork+setsid (Bitcoin Core -daemon)
@@ -694,6 +696,7 @@ proc rewriteCoreParFlags(args: seq[string]): seq[string] =
 proc parseArgs*(cmdline: seq[string]): tuple[cmd: Command, config: NimrodConfig, args: seq[string]] =
   ## Parse command line arguments
   ## Returns: command, config, and additional args
+  utxoCacheOverrideMiB = 0
   result.config = defaultConfig()
   result.cmd = cmdStart  # Default command
   result.args = @[]
@@ -829,13 +832,14 @@ proc parseArgs*(cmdline: seq[string]): tuple[cmd: Command, config: NimrodConfig,
       of "dbcache":
         try:
           let v = parseInt(p.val)
-          if v < 0 or v > 1048576:
-            echo "dbcache must be 0-1048576 MiB (0 = compiled default ~2 GiB)"
+          if v > 1048576:
+            echo "dbcache must be at most 1048576 MiB"
             quit(1)
-          result.config.dbcacheMiB = v
+          let clamped = max(v, MinDbCacheMiB)
+          result.config.dbcacheMiB = clamped
           # See the note at the other --dbcache parse site: this is what makes
           # the flag reach RocksDB at all.
-          if v > 0: utxoCacheOverrideMiB = max(v div 4, 256)
+          utxoCacheOverrideMiB = max(clamped div 4, 256)
         except ValueError:
           echo "Invalid dbcache: " & p.val
           quit(1)
@@ -1179,6 +1183,14 @@ proc limitedGetDataAction(state: NodeState,
   limitedBlockRequestAction(false, state.chainState.bestHeight, h,
     active.isSome and array[32, byte](active.get()) == hash)
 
+proc wireMempoolSequence(state: NodeState) =
+  ## Give the PeerManager the mempool's sequence number, so broadcastTx can
+  ## stamp each peer it announces a tx to (Peer.lastInvSequence) and getdata
+  ## can serve that peer what it was told about (Core FindTxForGetData).
+  let mp = state.mempool
+  state.peerManager.mempoolSequence = proc(): uint64 {.gcsafe, raises: [].} =
+    if mp != nil: mp.getSequence() else: 0'u64
+
 proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
   ## Handle incoming P2P messages
   case msg.kind
@@ -1492,9 +1504,16 @@ proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
               discard state.chainState.enqueueBodyRepair(BlockHash(item.hash))
           notFound.add(item)
       elif item.invType == invTx or item.invType == invWitnessTx:
+        # Core FindTxForGetData (net_processing.cpp:2494): serve only a tx
+        # that was in the mempool before the last tx inv we sent this peer
+        # (info_for_relay).  One added since was never announced to it, so
+        # answering would let any peer probe the pool for unannounced txs
+        # (and clear a locally submitted tx's unbroadcast mark).
         let txid = TxId(item.hash)
-        let entryOpt = if state.mempool != nil: state.mempool.get(txid)
-                      else: none(MempoolEntry)
+        let entryOpt =
+          if state.mempool != nil:
+            state.mempool.infoForRelay(txid, peer.lastInvSeq())
+          else: none(MempoolEntry)
         if entryOpt.isSome:
           var txMsg = newTxMsg(entryOpt.get().tx)
           # Core ProcessGetData: MSG_TX is served TX_NO_WITNESS; only
@@ -1513,9 +1532,12 @@ proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
         # through the mempool's wtxid index (Core serves MSG_WTX by wtxid).
         # A wtxid-relay peer requests txs we announced via invWtx this way;
         # looking it up as a txid would miss for every segwit tx.
+        # Same announced-before gate as the txid branch (FindTxForGetData).
         let wtxid = TxId(item.hash)
-        let entryOpt = if state.mempool != nil: state.mempool.getByWtxid(wtxid)
-                      else: none(MempoolEntry)
+        let entryOpt =
+          if state.mempool != nil:
+            state.mempool.infoForRelayByWtxid(wtxid, peer.lastInvSeq())
+          else: none(MempoolEntry)
         if entryOpt.isSome:
           let txMsg = newTxMsg(entryOpt.get().tx)
           try:
@@ -1732,6 +1754,11 @@ proc handleMessage(state: NodeState, peer: Peer, msg: P2PMessage) {.async.} =
           sent += batch.len
         except CatchableError as e:
           debug "mempool inv send failed", peer = $peer, error = e.msg
+      # Core answers `mempool` inside the trickle round, which ends with
+      # m_last_inv_sequence = GetSequence(): the peer may fetch what it was
+      # just told about.
+      {.gcsafe.}:
+        peer.noteTxInvSent(state.mempool.getSequence())
       debug "served mempool inv to peer", peer = $peer, txCount = sent
 
   of mkPing:
@@ -2177,6 +2204,98 @@ proc generateCookieFile*(dataDir: string): string =
 
   hexPass
 
+type
+  BlkRecordLoc* = tuple[fileNum: int, offset: int64, size: int]
+
+const
+  MinBlkRecordSize* = 80         ## Minimum serialized block size (80-byte header; Core validation.cpp:4991)
+  MaxBlkRecordSize* = 4_000_000  ## MAX_BLOCK_SERIALIZED_SIZE
+
+proc xorDeobfuscate*(data: var openArray[byte], fileOffset: int64, key: array[8, byte]) =
+  if key == default(array[8, byte]):
+    return
+  for i in 0 ..< data.len:
+    data[i] = data[i] xor key[int((fileOffset + int64(i)) mod 8)]
+
+proc scanBlkFile*(
+  fileData: openArray[byte],
+  fileNum: int,
+  expectedMagic: array[4, byte],
+  xorKey: array[8, byte],
+  index: var Table[BlockHash, BlkRecordLoc]
+): int =
+  ## Scan one blk*.dat buffer and index complete [4B magic][4B size LE][block]
+  ## records by block hash. Stops without reading past `fileData.len` on zero
+  ## padding, bad magic, size outside 80..4_000_000, or a truncated record
+  ## (`blockOffset + size > fileData.len`).
+  let fileLen = fileData.len
+  var pos = 0
+
+  while pos <= fileLen - 8:
+    # Read and deobfuscate 8-byte record framing
+    var hdr: array[8, byte]
+    copyMem(addr hdr[0], unsafeAddr fileData[pos], 8)
+    xorDeobfuscate(hdr, int64(pos), xorKey)
+
+    # Check zero padding
+    if hdr[0] == 0 and hdr[1] == 0 and hdr[2] == 0 and hdr[3] == 0:
+      break
+
+    # Check magic
+    if hdr[0] != expectedMagic[0] or hdr[1] != expectedMagic[1] or
+       hdr[2] != expectedMagic[2] or hdr[3] != expectedMagic[3]:
+      echo "Bad magic at blk" & align($fileNum, 5, '0') & ".dat offset " & $pos
+      break
+
+    let rawSize =
+      uint32(hdr[4]) or
+      (uint32(hdr[5]) shl 8) or
+      (uint32(hdr[6]) shl 16) or
+      (uint32(hdr[7]) shl 24)
+
+    if rawSize < uint32(MinBlkRecordSize) or rawSize > uint32(MaxBlkRecordSize):
+      echo "Invalid block size " & $rawSize & " at offset " & $pos
+      break
+
+    let size = int(rawSize)
+    let blockOffset = pos + 8
+
+    if size > fileLen - blockOffset:
+      echo "Truncated block record (size " & $size & ", remaining " &
+           $(fileLen - blockOffset) & ") at blk" & align($fileNum, 5, '0') &
+           ".dat offset " & $pos
+      break
+
+    # Read and deobfuscate 80-byte header to get hash
+    var headerBytes = newSeq[byte](80)
+    copyMem(addr headerBytes[0], unsafeAddr fileData[blockOffset], 80)
+    xorDeobfuscate(headerBytes, int64(blockOffset), xorKey)
+    let header = deserializeBlockHeader(headerBytes)
+    let headerSer = serialize(header)
+    let hash = BlockHash(doubleSha256(headerSer))
+
+    index[hash] = (fileNum: fileNum, offset: int64(blockOffset), size: size)
+
+    inc result
+    pos = blockOffset + size
+
+proc readBlkRecord*(
+  fileData: openArray[byte],
+  loc: BlkRecordLoc,
+  xorKey: array[8, byte],
+  outData: var seq[byte]
+): bool =
+  ## Read and deobfuscate an indexed blk*.dat record from `fileData`, returning
+  ## false without reading past `fileData.len` if `loc` is out of bounds.
+  if loc.offset < 0 or loc.size < MinBlkRecordSize or
+     loc.size > MaxBlkRecordSize or
+     loc.offset > int64(fileData.len) - int64(loc.size):
+    return false
+  outData = newSeq[byte](loc.size)
+  copyMem(addr outData[0], unsafeAddr fileData[int(loc.offset)], loc.size)
+  xorDeobfuscate(outData, loc.offset, xorKey)
+  true
+
 proc runBlockImport*(config: NimrodConfig) =
   ## Import blocks from blk*.dat files or framed stdin.
   ## blk*.dat format: [4B magic LE][4B size LE][size bytes raw block] repeated
@@ -2193,8 +2312,8 @@ proc runBlockImport*(config: NimrodConfig) =
   var cs = newChainState(networkDir / "chainstate", params)
   if config.ibdFlushInterval > 0:
     cs.ibdDiskFlushInterval = config.ibdFlushInterval
-  # --dbcache override (no-op when 0); set on the instance so the startIBD
-  # below inherits the raised IBD entry-count target.
+  # --dbcache override (no-op when 0 / omitted); set on the instance so the
+  # startIBD below inherits the configured IBD entry-count target.
   cs.setDbCache(config.dbcacheMiB)
 
   # Initialize genesis if needed
@@ -2206,6 +2325,7 @@ proc runBlockImport*(config: NimrodConfig) =
       quit(1)
 
   let startHeight = cs.bestHeight
+  defer: cs.close()
   echo "Chain tip at height " & $startHeight
 
   cs.startIBD()
@@ -2331,14 +2451,8 @@ proc runBlockImport*(config: NimrodConfig) =
                  xorKey[0].toHex & xorKey[1].toHex & xorKey[2].toHex & xorKey[3].toHex &
                  xorKey[4].toHex & xorKey[5].toHex & xorKey[6].toHex & xorKey[7].toHex
 
-    proc xorDeobfuscate(data: var openArray[byte], fileOffset: int64, key: array[8, byte]) =
-      if key == default(array[8, byte]):
-        return
-      for i in 0 ..< data.len:
-        data[i] = data[i] xor key[int((fileOffset + int64(i)) mod 8)]
-
     # Build hash -> (fileNum, offset, size) index
-    var index = initTable[BlockHash, tuple[fileNum: int, offset: int64, size: int]]()
+    var index = initTable[BlockHash, BlkRecordLoc]()
     var fileNum = 0
 
     while true:
@@ -2347,51 +2461,12 @@ proc runBlockImport*(config: NimrodConfig) =
         break
 
       let fileData = readFile(filePath)
-      let fileLen = fileData.len
-      var pos = 0
-      var blocksInFile = 0
-
-      while pos + 8 <= fileLen:
-        # Read and deobfuscate header
-        var hdr: array[8, byte]
-        copyMem(addr hdr[0], unsafeAddr fileData[pos], 8)
-        xorDeobfuscate(hdr, int64(pos), xorKey)
-
-        # Check zero padding
-        if hdr[0] == 0 and hdr[1] == 0 and hdr[2] == 0 and hdr[3] == 0:
-          break
-
-        # Check magic
-        if hdr[0] != expectedMagic[0] or hdr[1] != expectedMagic[1] or
-           hdr[2] != expectedMagic[2] or hdr[3] != expectedMagic[3]:
-          echo "Bad magic at blk" & align($fileNum, 5, '0') & ".dat offset " & $pos
-          break
-
-        let size = int(
-          uint32(hdr[4]) or
-          (uint32(hdr[5]) shl 8) or
-          (uint32(hdr[6]) shl 16) or
-          (uint32(hdr[7]) shl 24)
-        )
-
-        if size <= 0 or size > 4_000_000:
-          echo "Invalid block size " & $size & " at offset " & $pos
-          break
-
-        let blockOffset = pos + 8
-
-        # Read and deobfuscate 80-byte header to get hash
-        var headerBytes = newSeq[byte](80)
-        copyMem(addr headerBytes[0], unsafeAddr fileData[blockOffset], 80)
-        xorDeobfuscate(headerBytes, int64(blockOffset), xorKey)
-        let header = deserializeBlockHeader(headerBytes)
-        let headerSer = serialize(header)
-        let hash = BlockHash(doubleSha256(headerSer))
-
-        index[hash] = (fileNum: fileNum, offset: int64(blockOffset), size: size)
-
-        blocksInFile += 1
-        pos = blockOffset + size
+      let blocksInFile =
+        if fileData.len > 0:
+          scanBlkFile(fileData.toOpenArrayByte(0, fileData.high),
+                      fileNum, expectedMagic, xorKey, index)
+        else:
+          0
 
       echo "Scanned blk" & align($fileNum, 5, '0') & ".dat: " &
            $blocksInFile & " blocks (total: " & $index.len & ")"
@@ -2432,9 +2507,17 @@ proc runBlockImport*(config: NimrodConfig) =
         cachedFileData = readFile(filePath)
         cachedFileNum = loc.fileNum
 
-      var blockData = newSeq[byte](loc.size)
-      copyMem(addr blockData[0], unsafeAddr cachedFileData[loc.offset], loc.size)
-      xorDeobfuscate(blockData, loc.offset, xorKey)
+      var blockData: seq[byte]
+      let okRead =
+        if cachedFileData.len > 0:
+          readBlkRecord(cachedFileData.toOpenArrayByte(0, cachedFileData.high),
+                        loc, xorKey, blockData)
+        else:
+          false
+      if not okRead:
+        echo "Truncated blk" & align($loc.fileNum, 5, '0') &
+             ".dat record at height " & $height & ". Stopping."
+        break
 
       let blk = deserializeBlock(blockData)
 
@@ -2744,9 +2827,9 @@ proc startNode*(config: NimrodConfig) {.async.} =
     info "assumevalid DISABLED (--noassumevalid): verifying ALL scripts from genesis"
   if config.ibdFlushInterval > 0:
     state.chainState.ibdDiskFlushInterval = config.ibdFlushInterval
-  # --dbcache override (no-op when 0); set once on the single ChainState
+  # --dbcache override (no-op when 0 / omitted); set once on the single ChainState
   # instance the daemon shares, so the SyncManager and RPC startIBD call
-  # sites inherit the raised byte ceiling + IBD entry target without each
+  # sites inherit the configured byte ceiling + IBD entry target without each
   # needing `config` plumbed through.
   state.chainState.setDbCache(config.dbcacheMiB)
 
@@ -2932,6 +3015,7 @@ proc startNode*(config: NimrodConfig) {.async.} =
   if config.externalIPs.len > 0 and not config.listenEnabled:
     warn "--externalip has no effect with --nolisten (nothing is advertised)"
   state.peerManager.updateHeight(state.chainState.bestHeight)
+  state.wireMempoolSequence()
   state.peerManager.setMessageCallback(messageCallback(state))
   # NI-6: peers and their transports belong to THIS (main) loop. RPC handlers
   # post their P2P side effects here instead of driving transports from the

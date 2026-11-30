@@ -142,6 +142,13 @@ type
     feeFilterRate*: uint64
     sendHeaders*: bool
     wtxidRelay*: bool
+    lastInvSequence: Atomic[uint64]  # Core TxRelay::m_last_inv_sequence (starts at 1):
+                                     # mempool sequence at the last tx inv sent to this
+                                     # peer.  getdata serves only txs that entered the
+                                     # pool before it (Core FindTxForGetData).
+    nextInvSendTime*: chronos.Moment # Core TxRelay::m_next_inv_send_time: when this
+                                     # peer's next trickle round is due (default 0 =
+                                     # due at once, as in Core).
     wantsAddrV2*: bool           # Peer signaled ADDRv2 support (BIP155)
     sendsPackages*: bool         # Peer sent BIP-331 sendpackages
     pkgRelayVersion*: uint32     # BIP-331 protocol version (0 if not negotiated)
@@ -298,7 +305,7 @@ macro peerDefectBoundary*(prc: untyped): untyped =
 proc newPeer*(address: string, port: uint16, params: ConsensusParams,
               direction: PeerDirection = pdOutbound): Peer =
   let now = chronos.Moment.now()
-  Peer(
+  result = Peer(
     address: address,
     port: port,
     state: psDisconnected,
@@ -351,6 +358,7 @@ proc newPeer*(address: string, port: uint16, params: ConsensusParams,
     # Overwritten by connect / inbound accept once the socket is up.
     connectedAt: stdtimes.getTime()
   )
+  result.lastInvSequence.store(1'u64, moRelease)
 
 proc versionTimeOffset*(peerTimestamp: int64): int64 =
   ## Peer clock offset from a VERSION message: peerTimestamp - our time.
@@ -834,6 +842,21 @@ proc servesFullHistory*(): bool =
 # Core net_processing.cpp NODE_NETWORK_LIMITED_MIN_BLOCKS: the recent window a
 # limited-only node promises to serve.
 const NodeNetworkLimitedMinBlocks* = 288'i32
+
+proc lastInvSeq*(peer: Peer): uint64 {.inline.} =
+  ## Read the peer's last tx-inv sequence (Core TxRelay::m_last_inv_sequence).
+  peer.lastInvSequence.load(moAcquire)
+
+proc noteTxInvSent*(peer: Peer, mempoolSequence: uint64) =
+  ## Core SendMessages (net_processing.cpp:6085-6087): after a tx inv round,
+  ## m_last_inv_sequence = mempool.GetSequence(), so every tx that was in the
+  ## pool at that point may now be fetched by this peer.  Monotonic atomic max
+  ## so concurrent readers/writers never move it backwards.
+  var cur = peer.lastInvSequence.load(moAcquire)
+  while mempoolSequence > cur:
+    if peer.lastInvSequence.compareExchange(cur, mempoolSequence,
+                                            moAcquireRelease, moAcquire):
+      break
 
 proc shouldDisconnectForLimitedBlockRequest*(servesFull: bool, tipHeight,
                                              blockHeight: int32): bool =

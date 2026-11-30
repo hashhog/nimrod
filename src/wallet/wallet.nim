@@ -17,10 +17,17 @@ export coinselection
 export db_sqlite.WalletDb, db_sqlite.StoredKey, db_sqlite.StoredUtxo
 export db_sqlite.StoredWatchedDescriptor, db_sqlite.saveWatchedDescriptor,
        db_sqlite.getWatchedDescriptors, db_sqlite.setWalletFlag,
+       db_sqlite.saveDescriptorSecret, db_sqlite.getDescriptorSecrets,
+       db_sqlite.deleteWatchedDescriptor, db_sqlite.saveImportedDescriptor,
+       db_sqlite.saveDescriptorScriptCache, db_sqlite.getDescriptorScriptCache,
        db_sqlite.getWalletFlag
 
 type
   WalletError* = object of CatchableError
+
+  WalletKeypoolRanOutError* = object of WalletError
+    ## A locked wallet was asked for a key past the ones it derived while
+    ## unlocked.  RPC maps it to Core's RPC_WALLET_KEYPOOL_RAN_OUT (-12).
 
   ExtendedKey* = object
     key*: array[32, byte]           ## Private key or chain code (public x-coord stored separately)
@@ -155,6 +162,16 @@ type
     # sqlite wallet_flags table and restored on load.
     # Reference: bitcoin-core/src/wallet/walletutil.h WALLET_FLAG_DISABLE_PRIVATE_KEYS.
     privateKeysDisabled*: bool
+    ## Private forms of imported descriptors, keyed by the PUBLIC canonical
+    ## descriptor string that watched_descriptors and watchedScripts hold.
+    ## Each value is sealed (sealDescriptorSecret): IV || AES-256-CBC under a
+    ## key derived from the HD seed, so it opens only while the seed is in
+    ## memory (unencrypted, or encrypted and unlocked). Persisted in the
+    ## descriptor_secrets table. Core encrypts descriptor keys in an
+    ## encrypted wallet too (wallet/scriptpubkeyman.cpp
+    ## DescriptorScriptPubKeyMan::AddDescriptorKeyWithDB -> EncryptSecret,
+    ## WriteCryptedDescriptorKey). cffix-nimrod-listdescriptors-private.
+    descriptorSecrets*: Table[string, seq[byte]]
     # Watch-only scripts registered via importdescriptors:
     # scriptPubKey bytes -> WatchedScript. Checked by scanBlockForWallet /
     # buildTxAmounts when findKeyForScript misses, so watched outputs are
@@ -168,6 +185,10 @@ const BIP39_WORDLIST* = staticRead("../../resources/bip39-english.txt").strip().
 
 # Hardened derivation constant
 const HARDENED* = 0x80000000'u32
+
+# Core's message for GetNewDestination on an exhausted keypool
+# (wallet/rpc/addresses.cpp getnewaddress / getrawchangeaddress).
+const KeypoolRanOutMsg* = "Error: Keypool ran out, please call keypoolrefill first"
 
 # Coinbase maturity - outputs can only be spent after this many confirmations
 const CoinbaseMaturity* = 100
@@ -185,6 +206,64 @@ proc seedBytes*(wallet: Wallet): seq[byte] =
   ## The raw seed the master key was derived from.
   let n = if wallet.seedLen >= 16 and wallet.seedLen <= 64: wallet.seedLen else: 64
   @(wallet.seed.toOpenArray(0, n - 1))
+
+const DescriptorSecretTag = "nimrod/descriptor-secret/v1"
+
+proc descriptorSecretKey(wallet: Wallet): array[32, byte] =
+  ## AES key for imported descriptor secrets: SHA256d(tag || HD seed). Using
+  ## the seed rather than the passphrase-derived key means encryptwallet and
+  ## walletpassphrasechange need no re-encryption pass: the seed is what the
+  ## passphrase protects, and while the wallet is locked it is not in memory.
+  ## sethdseed replaces the seed and re-seals (setHdSeed).
+  if wallet.isEncrypted and wallet.isLocked:
+    raise newException(WalletError,
+      "Error: Please enter the wallet passphrase with walletpassphrase first.")
+  let seed = wallet.seedBytes()
+  var zero = true
+  for b in seed:
+    if b != 0:
+      zero = false
+      break
+  if zero:
+    # Only a wallet created by an older build that never stored its seed.
+    raise newException(WalletError,
+      "Cannot store private keys: this wallet has no HD seed (run sethdseed first)")
+  var data = newSeqOfCap[byte](DescriptorSecretTag.len + seed.len)
+  for c in DescriptorSecretTag:
+    data.add(byte(c))
+  data.add(seed)
+  sha256d(data)
+
+proc sealDescriptorSecret*(wallet: Wallet, privateDesc: string): seq[byte] =
+  ## Encrypt a private descriptor string for wallet.descriptorSecrets.
+  let key = wallet.descriptorSecretKey()
+  let iv = generateIv()
+  var fullIv: array[32, byte]
+  copyMem(addr fullIv[0], unsafeAddr iv[0], 16)
+  var plain = newSeq[byte](privateDesc.len)
+  for i, c in privateDesc:
+    plain[i] = byte(c)
+  result = @iv
+  result.add(encryptSecret(key, plain, fullIv))
+  for i in 0 ..< plain.len:
+    plain[i] = 0
+
+proc openDescriptorSecret*(wallet: Wallet, sealed: seq[byte]): string =
+  ## Decrypt a value of wallet.descriptorSecrets. Raises WalletError when the
+  ## wallet is locked or the value does not decrypt.
+  let key = wallet.descriptorSecretKey()
+  if sealed.len < 32:
+    raise newException(WalletError, "corrupt descriptor secret")
+  var fullIv: array[32, byte]
+  copyMem(addr fullIv[0], unsafeAddr sealed[0], 16)
+  var plain: seq[byte]
+  try:
+    plain = decryptSecret(key, sealed[16 .. ^1], fullIv)
+  except CrypterError:
+    raise newException(WalletError, "descriptor secret does not decrypt")
+  result = newString(plain.len)
+  for i, b in plain:
+    result[i] = char(b)
 
 proc canDeriveKeys*(wallet: Wallet): bool =
   ## True when the in-memory master key holds a private key (hardened BIP-32
@@ -399,6 +478,23 @@ proc deriveChild*(parent: ExtendedKey, index: uint32): ExtendedKey =
   if hardened and not parent.isPrivate:
     raise newException(WalletError, "cannot derive hardened child from public key")
 
+  # The retry below is BIP-32's rule for an invalid CHILD (IL >= n or a zero
+  # result, ~2^-127 per index).  An invalid PARENT -- a zeroed private key,
+  # e.g. a locked wallet's cleared master, or an unparseable public key --
+  # makes libsecp reject every index, and the loop then walked the whole
+  # index space (~2^31 HMAC-SHA512 rounds) under the caller's locks.  Core's
+  # CExtKey::Derive only ever runs on a valid key.  The check costs one
+  # zero-tweak libsecp call and runs only after a rejection.
+  var zeroTweak: array[32, byte]
+  template failIfParentInvalid() =
+    let parentValid =
+      if parent.isPrivate: tweakSeckeyAdd(parent.key, zeroTweak).isSome
+      else: tweakPubkeyAdd(parent.publicKey, zeroTweak).isSome
+    if not parentValid:
+      raise newException(WalletError,
+        "cannot derive BIP-32 child: parent " &
+        (if parent.isPrivate: "private" else: "public") & " key is invalid")
+
   # W161 BUG-4: loop on the requested child index per BIP-32 spec.
   # Boundaries: hardened indexes live in [HARDENED, 2^32); unhardened in
   # [0, HARDENED). Wrapping past either edge is a spec violation and must
@@ -463,8 +559,10 @@ proc deriveChild*(parent: ExtendedKey, index: uint32): ExtendedKey =
         # (default array init) and isPrivate = false (already set above).
         return
 
-    # Libsecp rejected; bump curIndex per BIP-32 retry contract.
+    # Libsecp rejected.  First rule out an invalid parent (which no index can
+    # fix), then bump curIndex per the BIP-32 retry contract.
     # Preserve hardened/unhardened semantics: do not cross the boundary.
+    failIfParentInvalid()
     if hardened:
       if curIndex == high(uint32):
         raise newException(WalletError,
@@ -686,6 +784,11 @@ proc newWalletFromDb*(db: WalletDb, params: ConsensusParams,
 
 proc derivePath(wallet: Wallet, purpose, coinType, account, chain, index: uint32): DerivedKey =
   ## Derive a key at the specified BIP44/49/84/86 path
+  # Every path has hardened steps, which need the private master.  A locked
+  # encrypted wallet does not have it (lockWallet zeroes it); refuse here
+  # rather than hand a cleared key to BIP-32.
+  if wallet.isEncrypted and wallet.isLocked:
+    raise newException(WalletKeypoolRanOutError, KeypoolRanOutMsg)
   let path = "m/" & $purpose & "'/" & $coinType & "'/" & $account & "'/" & $chain & "/" & $index
   let extKey = derivePathStr(wallet.masterKey, path)
 
@@ -782,6 +885,11 @@ proc setHdSeed*(wallet: var Wallet, seed: openArray[byte]) =
   ## addresses across the entire derivation tree.
   if seed.len < 16 or seed.len > 64:
     raise newException(WalletError, "seed must be 16-64 bytes")
+  # Imported descriptor secrets are sealed under the old seed: open them now
+  # and re-seal under the new one below, or they would be lost.
+  var openedSecrets: seq[tuple[pubDesc, privDesc: string]] = @[]
+  for pubDesc, sealed in wallet.descriptorSecrets:
+    openedSecrets.add((pubDesc, wallet.openDescriptorSecret(sealed)))
   # Cache the seed (zero-pad / truncate into the fixed 64-byte slot for the
   # encrypted-on-disk path; derivation itself uses the raw bytes below).
   for i in 0 ..< wallet.seed.len:
@@ -799,6 +907,8 @@ proc setHdSeed*(wallet: var Wallet, seed: openArray[byte]) =
     copyMem(addr withIv[0], unsafeAddr iv[0], 16)
     copyMem(addr withIv[16], unsafeAddr ct[0], ct.len)
     wallet.encryptedSeed = withIv
+  for (pubDesc, privDesc) in openedSecrets:
+    wallet.descriptorSecrets[pubDesc] = wallet.sealDescriptorSecret(privDesc)
   # If the wallet has no accounts yet (e.g. created blank), seed the default
   # BIP-84 native-segwit account so getnewaddress works immediately.
   if wallet.accounts.len == 0:
@@ -815,7 +925,13 @@ proc setHdSeedFromMnemonic*(wallet: var Wallet, mnemonic: string,
   wallet.setHdSeed(s)
 
 proc ensureGap(wallet: var Wallet, account: var Account, isInternal: bool) =
-  ## Ensure there are enough unused addresses ahead of the next index
+  ## Ensure there are enough unused addresses ahead of the next index.
+  ## Without a private master key (a locked encrypted wallet) nothing can be
+  ## derived: the keys already derived are the keypool, and the top-up waits
+  ## for the next unlock (unlockWallet -> materializeAccounts), as Core's
+  ## TopUp does.
+  if not wallet.canDeriveKeys():
+    return
   let nextIdx = if isInternal: account.nextInternal else: account.nextExternal
   let chain: uint32 = if isInternal: 1 else: 0
 
@@ -899,6 +1015,12 @@ proc getNewAddress*(wallet: var Wallet, addrType: AddressType = P2WPKH,
     raise newException(WalletError, "account not found: " & $accountIdx)
 
   var account = wallet.accounts[actualIdx]
+
+  # Locked: serve only keys derived while unlocked; past them, fail fast.
+  let nextIdx = if isChange: account.nextInternal else: account.nextExternal
+  let poolLen = if isChange: account.internalKeys.len else: account.externalKeys.len
+  if nextIdx >= poolLen and not wallet.canDeriveKeys():
+    raise newException(WalletKeypoolRanOutError, KeypoolRanOutMsg)
 
   let key = if isChange:
     let idx = account.nextInternal
@@ -2097,6 +2219,9 @@ proc lockWallet*(wallet: var Wallet) =
 
   for i in 0 ..< wallet.masterKey.key.len:
     wallet.masterKey.key[i] = 0
+  # The key is gone, so the master is no longer a private key.  Leaving the
+  # flag set made canDeriveKeys-blind callers derive from an all-zero key.
+  wallet.masterKey.isPrivate = false
 
   wallet.isLocked = true
   wallet.unlockExpiry = 0
@@ -2112,10 +2237,30 @@ proc changePassphrase*(wallet: var Wallet, oldPassphrase: string,
   if newPassphrase.len == 0:
     raise newException(WalletError, "new passphrase cannot be empty")
 
-  # First unlock with old passphrase
+  # The old passphrase must decrypt the stored seed whether or not the wallet
+  # is unlocked. Core's ChangeWalletPassphrase runs DecryptMasterKey with the
+  # old passphrase unconditionally; skipping it while unlocked let anyone with
+  # RPC access during an unlock window replace a passphrase they did not know.
   let wasLocked = wallet.isLocked
   if wallet.isLocked:
     if not wallet.unlockWallet(oldPassphrase):
+      return false
+  else:
+    let (oldEncKey, _) = bytesToKeySha512Aes(wallet.encryptionSalt,
+                                              oldPassphrase,
+                                              wallet.encryptionRounds)
+    if wallet.encryptedSeed.len < 17:  # 16 bytes IV + at least 1 byte data
+      raise newException(WalletError, "invalid encrypted seed data")
+    var oldIv: array[32, byte]
+    copyMem(addr oldIv[0], addr wallet.encryptedSeed[0], 16)
+    let decrypted =
+      try:
+        decryptSecret(oldEncKey,
+                      wallet.encryptedSeed[16 ..< wallet.encryptedSeed.len],
+                      oldIv)
+      except CrypterError:
+        return false
+    if decrypted.len != wallet.seed.len or decrypted != @(wallet.seed):
       return false
 
   # Generate new salt

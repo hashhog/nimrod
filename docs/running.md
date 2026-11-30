@@ -73,7 +73,7 @@ the code but `--network=signet` is rejected with `Unknown network: signet`.
 |---|---|---|
 | `--assumevalid=0`, `--noassumevalid` | assume-valid on | Verify every script from genesis. Other values keep the built-in assume-valid block; an alternate hash cannot be given. |
 | `--prune=MiB` | `0` (off) | `1` = manual pruning with `pruneblockchain` only; `>= 550` = keep about that many MiB of blocks. 2-549 is rejected. |
-| `--dbcache=MiB` | `0` (built-in, about 2 GiB) | UTXO cache budget, 0-1048576. Raises the cache, never lowers it below the default. |
+| `--dbcache=MiB` | built-in (about 2 GiB) | UTXO cache budget in MiB (up to 1048576; values below 4 clamp to 4 MiB, like Core's `MIN_DB_CACHE`). Omitting the flag keeps the built-in default. |
 | `--maxmempool=MB` | `300` | Mempool memory budget in megabytes. After each accepted transaction, and once after a whole package, the pool drops expired transactions and is then trimmed, lowest-feerate cluster chunk first, while Bitcoin Core's `DynamicMemoryUsage` estimate of it exceeds this; that estimate is what `getmempoolinfo` reports as `usage`. |
 | `--par=N`, `--verify-threads=N` | `0` (auto) | Script-check threads, as Core's `-par`: 0 = auto, 1 = serial, < 0 leaves that many cores free. |
 | `--reindex` | off | Wipe the chainstate before starting and re-download from peers. |
@@ -154,7 +154,7 @@ Everything for a network lives in `<datadir>/<network>/`, mainnet included:
 
 A full mainnet node keeps every block. Plan for at least 1 TB of fast disk (SSD or
 NVMe), or prune with `--prune=550` or more. The default UTXO cache tops out around
-2 GiB; with `--dbcache` raised, initial sync is faster and RSS grows accordingly. Give the
+2 GiB; `--dbcache=MiB` scales it up or down (minimum 4 MiB) and RSS moves accordingly. Give the
 machine at least 8 GB of RAM. Initial sync with `--assumevalid=0` checks every script
 and takes days.
 

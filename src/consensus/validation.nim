@@ -2121,6 +2121,13 @@ proc validateBlock*(
     # CRITICAL: Maintain intra-block UTXOs for txs that spend outputs from earlier txs in same block
     var totalFees = int64(0)
     var intraBlockUtxos = initTable[string, UtxoEntry]()
+    # Outpoints already spent by an earlier tx of THIS block. Core's
+    # CCoinsViewCache::SpendCoin leaves the coin spent in the block's view, so
+    # a later tx spending it again fails CheckTxInputs with
+    # bad-txns-inputs-missingorspent (BLOCK_CONSENSUS). Deleting from
+    # intraBlockUtxos covers only outputs CREATED in this block; a coin from
+    # the UTXO set would otherwise fall through to the DB and be found again.
+    var spentInBlock = initTable[string, bool]()
     var totalSigopCost = 0  # Track sigop cost with witness discount
 
     # Determine which sigop rules apply to THIS block.
@@ -2169,6 +2176,8 @@ proc validateBlock*(
         let key = utxoMapKey(op.txid, op.vout)
         if key in intraBlockUtxos:
           return some(intraBlockUtxos[key])
+        if key in spentInBlock:
+          return none(UtxoEntry)
         if getUtxoOverride != nil:
           return getUtxoOverride(op)
         utxos.getUtxo(op)
@@ -2198,10 +2207,12 @@ proc validateBlock*(
         if not seqLockResult.isOk:
           return voidErr(seqLockResult.error)
 
-      # Mark spent UTXOs (remove from intra-block set or mark for removal from UTXO set)
+      # Mark spent UTXOs: remove an in-block output and tombstone the
+      # outpoint, so no later tx of this block can spend it again.
       for inp in tx.inputs:
         let key = utxoMapKey(inp.prevOut.txid, inp.prevOut.vout)
         intraBlockUtxos.del(key)
+        spentInBlock[key] = true
 
       # Add this transaction's outputs to intra-block UTXOs
       let thisTxid = tx.txid()
@@ -2282,6 +2293,10 @@ proc collectChecks*(
   ## are shared, not copied per input. CALLER must keep `txPrevoutsStore` alive
   ## for as long as any check in `checksOut` is accessed (runChecks blocks until
   ## all workers finish, so `verifyScripts` owns this contract automatically).
+  ##
+  ## Each `ScriptCheck.tx` points at `blk.txs[i]` itself, so `blk` must also
+  ## stay alive and unmodified while the checks are used (Core's CScriptCheck
+  ## holds `const CTransaction*` into the block the same way).
 
   # Compute block hash for script_flag_exceptions check
   let headerBytes = serialize(blk.header)
@@ -2335,9 +2350,13 @@ proc collectChecks*(
 
     # Append one TxPrevouts for this tx (moving the seq storage in — no heap copy).
     # The store was pre-sized above so this add() cannot trigger a realloc.
+    # Core: txsdata[i].Init(tx, spent_outputs) once per tx (ConnectBlock),
+    # so every input's signature checks share the whole-tx sighash digests.
+    let txdata = initPrecomputedTxData(tx, allAmounts, allScriptPubKeys)
     txPrevoutsStore.add(TxPrevouts(
       allAmounts: move(allAmounts),
-      allScriptPubKeys: move(allScriptPubKeys)
+      allScriptPubKeys: move(allScriptPubKeys),
+      txdata: txdata
     ))
     # Stable pointer into the last element (pre-sized, no realloc possible).
     let txPrevoutsPtr = addr txPrevoutsStore[txPrevoutsStore.len - 1]
@@ -2357,7 +2376,7 @@ proc collectChecks*(
       checksOut.add(ScriptCheck(
         scriptSig: inp.scriptSig,
         scriptPubKey: utxo.output.scriptPubKey,
-        tx: tx,
+        tx: unsafeAddr blk.txs[i],
         inputIndex: inputIdx,
         amount: utxo.output.value,
         flags: flags,
