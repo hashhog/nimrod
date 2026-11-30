@@ -4084,6 +4084,10 @@ proc applyBlock*(sm: SyncManager, blk: Block, height: int32): bool =
            height = height, error = e.msg
       return false
     sm.chainDb.applyBlock(blk, height)
+    if isFatal() or sm.chainDb.bestBlockHash != hash:
+      if isFatal():
+        sm.lastApplyError = fatalRefusal()
+      return false
 
   # Chain tip (NOT header tip - they're tracked separately). With a
   # ChainState the connect above already moved it; this only records the
@@ -5216,6 +5220,12 @@ proc processReceivedBlocks*(dl: BlockDownloader) =
         dl.receivedBlocks.del(height)
         continue
       sm.chainDb.applyBlock(blk, height)
+      if isFatal() or sm.chainDb.bestBlockHash != hashPRB:
+        if isFatal():
+          sm.lastApplyError = fatalRefusal()
+          break
+        dl.receivedBlocks.del(height)
+        continue
 
     # Update chain tip (hashPRB computed above).
     sm.chainTip = hashPRB

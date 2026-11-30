@@ -4981,12 +4981,23 @@ proc applyBlock*(cdb: ChainDb, blk: Block, height: int32) =
          height = height
     return
 
-  # Store full block body in flat blk*.dat
+  # Gate 6: after AbortNode nothing advances the chain.
+  if isFatal():
+    return
+
+  # Store full block body once in flat blk*.dat before committing the index/tip
+  # batch. Mirror connectBlock: retry once on transient I/O failure, then
+  # abortNode and return without committing the UTXO/index/tip batch or clearing
+  # any uncommitted staged overlay as committed.
   var applyDataPos = FlatFilePos(fileNum: -1, pos: -1)
   if cdb.blockMgr != nil:
-    let posOpt = bstore.storeBlock(cdb.blockMgr, blk, height, batch)
-    if posOpt.isSome:
-      applyDataPos = FlatFilePos(fileNum: posOpt.get().fileNum, pos: posOpt.get().dataPos)
+    var posOpt = bstore.storeBlock(cdb.blockMgr, blk, height, batch)
+    if posOpt.isNone:
+      posOpt = bstore.storeBlock(cdb.blockMgr, blk, height, batch)
+      if posOpt.isNone:
+        abortNode("failed to write block data for block " & $blockHash)
+        return
+    applyDataPos = FlatFilePos(fileNum: posOpt.get().fileNum, pos: posOpt.get().dataPos)
     bstore.stageMetaToBatch(cdb.blockMgr, batch)
 
   # Genesis block: skip transaction connection — see `connectBlock` (above)
@@ -5063,8 +5074,12 @@ proc applyBlock*(cdb: ChainDb, blk: Block, height: int32) =
   # W93: persist totalWork in cfMeta for crash-recovery consistency.
   batch.put(cfMeta, metaKey("totalwork"), @totalWork)
 
-  # Commit atomically
-  cdb.db.write(batch)
+  # Commit atomically (same retry-once + AbortNode discipline as connectBlock)
+  let rawDb = cdb.db
+  if not retryOnceOrAbort("applyBlock chainstate write",
+                          proc() {.gcsafe.} = rawDb.write(batch)):
+    bstore.discardStagedBlock(cdb.blockMgr, blockHash)
+    return
   bstore.clearStagedAfterCommit(cdb.blockMgr)
 
   # Update in-memory state
