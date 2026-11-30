@@ -206,6 +206,7 @@ const IncludedTests = [
   "test_miniscript",
   "test_minisketch",
   "test_misbehavior",
+  "test_cffix_time_too_new_no_punish",
   "test_mtp_blockheader",
   "test_mtp_sidebranch",
   "test_muhash_vectors",
