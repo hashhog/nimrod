@@ -86,6 +86,7 @@ const IncludedTests = [
   "test_block_relay_announce",
   "test_blockstore",
   "test_blockwork_exact",
+  "test_cffix_header_work_cache",
   "test_body_hole_backfill",
   "test_boot_body_audit_gate",
   "test_campaign_builtin_confirmation",
