@@ -377,6 +377,7 @@ const IncludedTests = [
   "test_w170_tapscript_codesep_sighash",
   "test_w171_headertip_livelock",
   "test_w85_contextual_block_header",
+  "test_cffix_header_contextual_checks",
   "test_w94_taproot_gates",
   "test_w95_bip340_schnorr",
   "test_w97_accept_block",
