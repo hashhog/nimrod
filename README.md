@@ -69,8 +69,8 @@ endpoint listens on `127.0.0.1:9332` (`--metricsbind=ADDR` changes the address,
 `--metricsport=0` turns it off; a busy port only disables metrics).
 
 A full mainnet node keeps every block: plan for at least 1 TB of fast disk, or use
-`--prune=550` (or larger, in MiB) to keep only recent blocks. `--dbcache=<MiB>` raises
-the UTXO cache above its default of about 2 GiB; give the machine at least 8 GB of RAM.
+`--prune=550` (or larger, in MiB) to keep only recent blocks. `--dbcache=<MiB>` sets
+the UTXO cache budget (default about 2 GiB, minimum 4 MiB); give the machine at least 8 GB of RAM.
 `--assumevalid=0` checks every script from genesis instead of trusting the built-in
 assume-valid block.
 

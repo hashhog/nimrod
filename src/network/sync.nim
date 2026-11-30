@@ -61,6 +61,17 @@ type
     tip*: BlockHash
     tipHeight*: int32
     totalWork*: array[32, byte]    ## Cumulative work of the chain
+    # Cumulative work THROUGH each active height — Core's
+    # CBlockIndex::nChainWork, kept per height so the work at a non-tip active
+    # ancestor is an O(1) read instead of a walk from genesis. It holds exactly
+    # what that walk returned: on a dense chain the calculateWork sum over
+    # 0..i (never a stored block-index row's totalWork, which pre-0be5041
+    # rows carry quantised and too LOW — chainstate.nim calculateWork note);
+    # on a snapshot-grafted chain the tip's totalWork minus the filled
+    # headers above i. Each append adds the new header's work to the previous
+    # slot. Trusted only while `cumWork.len == headers.len`; a chain built by
+    # hand without it (or left inconsistent) falls back to summing.
+    cumWork*: seq[array[32, byte]]
     # Competing-fork headers that branch BELOW the active tip.  Keyed by the
     # fork header's own hash.  Populated by handleHeaders' fork arm (does NOT
     # ban the peer); read by requestBlocks to walk the fork's ancestry and
@@ -179,6 +190,13 @@ type
     # Last time planRepairInventory was allowed to retry in-flight hole
     # fetches. A mute peer must not pin a retained-range hole forever.
     lastRepairRequest*: SyncTime
+    # Memo for reliableChainWorkAt's dense GetBlockProof sum: the work through
+    # header-chain height `chainWorkMemoHeight` (hash `chainWorkMemoHash`).
+    # Lets the tip-extend anti-DoS check extend the previous sum instead of
+    # re-walking from genesis on every headers message. -1 = empty.
+    chainWorkMemoHeight*: int
+    chainWorkMemoHash*: BlockHash
+    chainWorkMemo*: UInt256
     # Blocks known to be consensus-invalid (BLOCK_FAILED_VALID) and their
     # descendants — Core InvalidBlockFound / InvalidChainFound. Mirrors the
     # persisted BlockIndex.failureFlags (the authority; see isKnownInvalid) so
@@ -293,9 +311,16 @@ proc reconcileActiveChain*(sm: SyncManager): bool {.gcsafe, raises: [].}
 # 256-bit arithmetic for proof of work calculations
 # =============================================================================
 
+var headerWorkEvals* {.threadvar.}: int
+  ## Count of per-header work evaluations (calculateWork, and the
+  ## getBlockProof sums in classifyHeaderBatch). Test instrument only: lets a
+  ## test assert that the work at an active ancestor is read, not recomputed
+  ## from genesis (tests/test_cffix_header_work_cache.nim).
+
 proc calculateWork*(bits: uint32): array[32, byte] =
   ## Calculate work for a block: 2^256 / (target+1)
   ## This represents the expected number of hashes to find this block
+  inc headerWorkEvals
   let target = compactToTarget(bits)
 
   # Check for zero target (invalid)
@@ -439,6 +464,31 @@ proc initHeaderChain*(genesisHeader: BlockHeader,
   result.tip = genesisHash
   result.tipHeight = 0
   result.totalWork = calculateWork(genesisHeader.bits)
+  result.cumWork.add(result.totalWork)
+
+proc cachedWorkAt(hc: HeaderChain, idx: int): Option[array[32, byte]] =
+  ## Cumulative work through active slot `idx`, if the per-height cache is
+  ## consistent with the header seq. none -> caller must compute it.
+  if hc.cumWork.len == hc.headers.len and idx >= 0 and idx < hc.cumWork.len:
+    some(hc.cumWork[idx])
+  else:
+    none(array[32, byte])
+
+proc appendActiveHeader*(hc: var HeaderChain, header: BlockHeader,
+                         hash: BlockHash, height: int32) =
+  ## Extend the active header chain by one header: seq slot, hash index,
+  ## cumulative work and the per-height work cache move together.
+  let idx = hc.headers.len
+  let cacheOk = hc.cumWork.len == idx
+  hc.headers.add(header)
+  hc.hashes.add(hash)
+  hc.byHash[hash] = idx
+  let hw = calculateWork(header.bits)
+  hc.totalWork = addWork(hc.totalWork, hw)
+  if cacheOk:
+    hc.cumWork.add(if idx == 0: hw else: addWork(hc.cumWork[idx - 1], hw))
+  hc.tip = hash
+  hc.tipHeight = height
 
 proc hasHeader*(hc: HeaderChain, hash: BlockHash): bool =
   hash in hc.byHash
@@ -506,6 +556,10 @@ proc resolveParentWork*(hc: HeaderChain,
     let idx = hc.byHash[prevHash]
     if idx == int(hc.tipHeight):
       return some((height: int32(idx), totalWork: hc.totalWork))
+    # Core reads pindexPrev->nChainWork; the per-height cache is that read.
+    let cached = hc.cachedWorkAt(idx)
+    if cached.isSome:
+      return some((height: int32(idx), totalWork: cached.get()))
     if len(hc.byHash) == hc.headers.len:
       var w: array[32, byte]
       for i in 0 .. idx:
@@ -613,21 +667,6 @@ proc isUnevaluableHeaderError*(err: string): bool {.inline.} =
   ## True when `validateHeader`'s rejection means "we could not evaluate the
   ## rule", not "the header is invalid".  Never ban/penalise on this.
   err == HeaderErrCannotEvaluate
-
-const HeaderErrTimeTooNew* = "time-too-new"
-  ## `validateHeader` error token for a header whose nTime is more than
-  ## MAX_FUTURE_BLOCK_TIME ahead of our clock — Core's BLOCK_TIME_FUTURE
-  ## "time-too-new" (validation.cpp:4108).  The header is not known-invalid:
-  ## it may become acceptable once our clock catches up, and our clock may be
-  ## the wrong one.  Core's MaybePunishNodeForBlock therefore does not punish
-  ## it (net_processing.cpp:1943, `case BLOCK_TIME_FUTURE: break;`).
-
-proc isNoPunishHeaderError*(err: string): bool {.inline.} =
-  ## True when `validateHeader`'s rejection must drop the header WITHOUT a
-  ## misbehaviour penalty.  Covers time-too-new only; the unevaluable-diffbits
-  ## case has its own handling (`isUnevaluableHeaderError`, it also asks for
-  ## the bridging headers).
-  err == HeaderErrTimeTooNew
 
 proc lookupHeaderByHash*(hc: HeaderChain, hash: BlockHash):
     Option[tuple[header: BlockHeader, height: int32]] =
@@ -829,6 +868,115 @@ proc validateDifficultyRetarget*(header: BlockHeader, hc: HeaderChain,
     return true # Genesis has no parent to measure against.
   checkHeaderDiffbits(hc, header, params) == dboOk
 
+# =============================================================================
+# ContextualCheckBlockHeader gates 2-5 AT HEADER ADMISSION
+# (Bitcoin Core validation.cpp:4091-4118)
+#
+# Core runs ContextualCheckBlockHeader from AcceptBlockHeader for EVERY header,
+# active-tip extension and competing fork alike.  After bad-diffbits (above)
+# come time-too-old (:4092), the BIP94 timewarp floor (:4102), time-too-new
+# (:4108) and bad-version (:4113).  The fork arm used to run none of them and
+# the active arm skipped timewarp and bad-version, so such headers were stored
+# in `sideHeaders`/`byHash` and written to RocksDB as header-only rows.
+#
+# The rules themselves are not re-implemented here: they are
+# validation.contextualCheckBlockHeaderEx, which takes the chain-derived
+# inputs (parent header, MTP) explicitly.  This file supplies those inputs
+# from THE CANDIDATE'S OWN ANCESTRY (prev-pointer hops), and pins Ex's nBits
+# gate to the header's own nBits because bad-diffbits has already been
+# decided by `checkHeaderDiffbits` over the real pointer walk (Ex's own
+# ancestor model is a synthetic one meant for the differential shim).
+# =============================================================================
+
+type
+  HeaderContextOutcome* = enum
+    hcoOk          ## gates 2-5 passed
+    hcoTimeTooOld  ## nTime <= parent's MTP — Core "time-too-old"
+    hcoTimewarp    ## BIP94 floor — Core "time-timewarp-attack"
+    hcoTimeTooNew  ## nTime > now + 2h — Core "time-too-new" (BLOCK_TIME_FUTURE:
+                   ## not punished by Core, net_processing.cpp:1943)
+    hcoBadVersion  ## obsolete nVersion — Core "bad-version"
+
+const
+  HeaderErrTimeTooOld* = "timestamp not greater than MTP"
+  HeaderErrTimewarp* = "time-timewarp-attack"
+  HeaderErrTimeTooNew* = "time-too-new"
+    ## `validateHeader` error token for a header whose nTime is more than
+    ## MAX_FUTURE_BLOCK_TIME ahead of our clock — Core's BLOCK_TIME_FUTURE
+    ## "time-too-new" (validation.cpp:4108).  The header is not known-invalid:
+    ## it may become acceptable once our clock catches up, and our clock may be
+    ## the wrong one.  Core's MaybePunishNodeForBlock therefore does not punish
+    ## it (net_processing.cpp:1943, `case BLOCK_TIME_FUTURE: break;`).
+  HeaderErrBadVersion* = "bad-version"
+
+proc isNoPunishHeaderError*(err: string): bool {.inline.} =
+  ## True when `validateHeader`'s rejection must drop the header WITHOUT a
+  ## misbehaviour penalty.  Covers time-too-new only; the unevaluable-diffbits
+  ## case has its own handling (`isUnevaluableHeaderError`, it also asks for
+  ## the bridging headers).
+  err == HeaderErrTimeTooNew
+
+proc medianTimePastByAncestry*(hc: HeaderChain, hash: BlockHash): Option[uint32] =
+  ## Core CBlockIndex::GetMedianTimePast (chain.h) of the header `hash`:
+  ## the median of it and up to 10 of its ancestors, reached by following
+  ## prev POINTERS across the active chain and `sideHeaders` — never by
+  ## height, which at a fork describes a different branch.  `none` when an
+  ## ancestor the window needs is not in our index (our gap, not the peer's).
+  var window: seq[BlockHeader]
+  var cur = hc.lookupHeaderByHash(hash)
+  while window.len < MedianTimeSpan:
+    if cur.isNone:
+      return none(uint32)
+    let c = cur.get()
+    window.add(c.header)
+    if c.height == 0:
+      break
+    let up = hc.lookupHeaderByHash(c.header.prevBlock)
+    if up.isSome and up.get().height >= c.height:
+      return none(uint32)
+    cur = up
+  some(getMedianTimePast(window))
+
+proc checkHeaderContext*(header: BlockHeader, height: int32,
+                         prevHeader: BlockHeader, prevHash: BlockHash,
+                         mtp: uint32, params: ConsensusParams,
+                         nowSec: int64 = 0): HeaderContextOutcome =
+  ## ContextualCheckBlockHeader gates 2-5 in Core's order.  `prevHeader`,
+  ## `prevHash` and `mtp` must describe the candidate's OWN parent.
+  ## `nowSec` = 0 means the wall clock.
+  # Ex's synthetic getAncestor closure can raise, and its effect is inferred
+  # into this proc even though the pinned nBits means it is never called; the
+  # async handleHeaders cannot carry an unlisted raise.  If anything did
+  # escape, fail closed on the header (same reasoning as requiredBitsForHeader).
+  var r: ValidationResult[void]
+  {.cast(gcsafe).}:
+    try:
+      r = contextualCheckBlockHeaderEx(header, height, prevHeader, prevHash,
+                                       mtp, params,
+                                       expectedBitsOverride = int64(header.bits))
+    except Exception:
+      return hcoBadVersion
+  var badVersion = false
+  if not r.isOk:
+    case r.error
+    of veBadTimestamp:
+      return hcoTimeTooOld
+    of veTimeWarpAttack:
+      return hcoTimewarp
+    of veBadBlockVersion:
+      # Core checks time-too-new (:4108) BEFORE bad-version (:4113).
+      badVersion = true
+    else:
+      # Gate 1 was pinned to the header's own nBits, so Ex cannot return
+      # anything else; treat a surprise as invalid rather than admit it.
+      return hcoBadVersion
+  let now = if nowSec != 0: nowSec else: getTime().toUnix()
+  if int64(header.timestamp) > now + int64(MaxFutureBlockTime):
+    return hcoTimeTooNew
+  if badVersion:
+    return hcoBadVersion
+  hcoOk
+
 proc validateHeader*(header: BlockHeader, hc: HeaderChain, height: int32,
                      params: ConsensusParams,
                      minPowChecked: bool = true): tuple[valid: bool,
@@ -891,11 +1039,26 @@ proc validateHeader*(header: BlockHeader, hc: HeaderChain, height: int32,
       # Not a peer offence: the caller must drop without penalty.
       return (false, HeaderErrCannotEvaluate)
 
-    # Gate 2 — time-too-old (MTP).  Core validation.cpp:4092-4093.
-    if not validateHeaderMTP(header, hc, height):
-      return (false, "timestamp not greater than MTP")
+    # Gates 2-5 — time-too-old (:4092), BIP94 timewarp (:4102), time-too-new
+    # (:4108), bad-version (:4113).  This arm only admits a header that
+    # extends our tip, so the tip IS the candidate's parent and the height
+    # index up to it IS the candidate's ancestry (the MTP read below is the
+    # one this arm has always used, which also copes with snapshot-grafted
+    # chains whose lower heights are holes).
+    let parentOpt = hc.lookupHeaderByHash(prevHash)
+    if parentOpt.isNone:
+      return (false, HeaderErrCannotEvaluate)
+    let mtp = getMedianTimePastFromChain(hc, height - 1)
+    case checkHeaderContext(header, height, parentOpt.get().header, prevHash,
+                            mtp, params)
+    of hcoOk: discard
+    of hcoTimeTooOld: return (false, HeaderErrTimeTooOld)
+    of hcoTimewarp: return (false, HeaderErrTimewarp)
+    of hcoTimeTooNew: return (false, HeaderErrTimeTooNew)
+    of hcoBadVersion: return (false, HeaderErrBadVersion)
+    return (true, "")
 
-  # time-too-new.  Core validation.cpp:4108.
+  # Height 0 (genesis) has no parent: only time-too-new applies.
   let now = getTime().toUnix().uint32
   if header.timestamp > now + uint32(MaxFutureBlockTime):
     return (false, HeaderErrTimeTooNew)
@@ -944,6 +1107,15 @@ proc loadHeaderChainFromDb*(chainDb: ChainDb,
   var prevHash = genesisHash
   var loaded: int32 = 0
   var height = 1'i32
+  # Exact per-height work for the cumWork cache. nBits changes once per
+  # retarget period on mainnet, so the 256-bit division runs a few hundred
+  # times for the whole chain, not once per header.
+  var bitsWork = initTable[uint32, array[32, byte]]()
+  proc workOf(bits: uint32): array[32, byte] =
+    if bits in bitsWork:
+      return bitsWork.getOrDefault(bits)
+    result = calculateWork(bits)
+    bitsWork[bits] = result
   while height <= bestHeight:
     let hashOpt = chainDb.getBlockHashByHeight(height)
     if hashOpt.isNone:
@@ -976,6 +1148,7 @@ proc loadHeaderChainFromDb*(chainDb: ChainDb,
     # Use the cumulative work the block index already cached for this block
     # (kept consistent with connectBlock); no need to re-sum per header.
     result.totalWork = idx.totalWork
+    result.cumWork.add(addWork(result.cumWork[^1], workOf(idx.header.bits)))
     prevHash = hash
     inc loaded
     inc height
@@ -1036,6 +1209,8 @@ proc loadHeaderChainFromDb*(chainDb: ChainDb,
 
   result.headers.setLen(int(bestHeight) + 1)
   result.hashes.setLen(int(bestHeight) + 1)
+  # Hole slots stay zero; they have no byHash entry, so no lookup reads them.
+  result.cumWork.setLen(int(bestHeight) + 1)
   for idx in suffix:
     let i = int(idx.height)
     if i <= 0 or i > int(bestHeight):
@@ -1046,6 +1221,17 @@ proc loadHeaderChainFromDb*(chainDb: ChainDb,
   result.tip = suffix[^1].hash
   result.tipHeight = bestHeight
   result.totalWork = suffix[^1].totalWork
+  # Filled slots: tip work minus the filled headers above (the walk
+  # resolveParentWork does on a grafted chain), so the cache answers the same.
+  block:
+    var w = result.totalWork
+    var i = int(bestHeight)
+    while i >= 1:
+      if result.byHash.getOrDefault(result.hashes[i], -1) == i:
+        result.cumWork[i] = w
+        w = subtractWork(w, workOf(result.headers[i].bits))
+      dec i
+    result.cumWork[0] = w
   loaded = int32(suffix.len)
   info "reloaded header chain from snapshot suffix",
        tipHeight = result.tipHeight, bestHeight = bestHeight,
@@ -1061,6 +1247,10 @@ proc noteBlockFetchRequested*(sm: SyncManager, hash: BlockHash) =
   if sm.fetchRequested.len >= MaxFetchRequested:
     sm.fetchRequested.clear()
   sm.fetchRequested.incl(hash)
+
+# Forward declaration: newSyncManager installs it as PeerManager's
+# peerRemovedHook; it is defined next to cleanupPeerHeadersSync.
+proc onPeerDisconnected*(sm: SyncManager, peer: Peer) {.gcsafe, raises: [].}
 
 proc newSyncManager*(pm: PeerManager, chainDb: ChainDb,
                      params: ConsensusParams,
@@ -1112,12 +1302,15 @@ proc newSyncManager*(pm: PeerManager, chainDb: ChainDb,
     filterIndex: filterIndex,
     coinStatsIndex: coinStatsIndex,
     txoSpenderIndex: txoSpenderIndex,
-    lastRepairRequest: getTime()
+    lastRepairRequest: getTime(),
+    chainWorkMemoHeight: -1
   )
   if pm != nil:
     let sm = result
     pm.blockFetchHook = proc(hash: BlockHash) {.gcsafe, raises: [].} =
       sm.noteBlockFetchRequested(hash)
+    pm.peerRemovedHook = proc(peer: Peer) {.gcsafe, raises: [].} =
+      sm.onPeerDisconnected(peer)
 
   # Initialize with genesis if chain is empty
   if chainDb.bestHeight < 0:
@@ -1574,6 +1767,72 @@ proc calculateClaimedHeadersWork*(headers: seq[BlockHeader]): UInt256 =
   for header in headers:
     result = result + headerssync.getBlockProof(header)
 
+proc reliableChainWorkAt*(sm: SyncManager, idx: int,
+                          hash: BlockHash): UInt256 =
+  ## Cumulative chain work through header-chain entry `idx` (whose hash is
+  ## `hash`), Core's CBlockIndex::nChainWork, taken from a source that does
+  ## not depend on the incrementally cached `headerChain.totalWork` (that
+  ## cache can be zero, quantised or use calculateWork; see the 967057 note
+  ## in classifyHeaderBatch).
+  ##
+  ## * Dense genesis-rooted chain (every slot filled): GetBlockProof summed
+  ##   from genesis through `idx`, exactly Core's nChainWork. The sum is
+  ##   memoised and extended from the last answer when that answer is still
+  ##   an ancestor (same hash at its height; a hash commits to its ancestry),
+  ##   so a peer cannot make each headers message re-walk the whole chain.
+  ## * Snapshot-grafted chain (holes below the tail): the persisted block
+  ##   index row's totalWork for `hash`.
+  ## * Neither available: zero, so the caller falls back to the anti-DoS
+  ##   path (Core's behaviour for a chain_start without enough work).
+  if idx < 0 or idx >= sm.headerChain.headers.len or
+      idx >= sm.headerChain.hashes.len or sm.headerChain.hashes[idx] != hash:
+    return initUInt256()
+  if len(sm.headerChain.byHash) == sm.headerChain.headers.len:
+    var start = 0
+    var w = initUInt256()
+    let m = sm.chainWorkMemoHeight
+    if m >= 0 and m <= idx and m < sm.headerChain.hashes.len and
+        sm.headerChain.hashes[m] == sm.chainWorkMemoHash:
+      start = m + 1
+      w = sm.chainWorkMemo
+    for i in start .. idx:
+      w = w + headerssync.getBlockProof(sm.headerChain.headers[i])
+    sm.chainWorkMemoHeight = idx
+    sm.chainWorkMemoHash = hash
+    sm.chainWorkMemo = w
+    return w
+  if sm.chainDb != nil:
+    let row = sm.chainDb.getBlockIndex(hash)
+    if row.isSome:
+      return initUInt256(row.get().totalWork)
+  initUInt256()
+
+proc tipExtendMeetsMinimumChainWork*(sm: SyncManager,
+                                     headers: seq[BlockHeader]): bool =
+  ## True when `headers` extends the header tip of a chain above genesis AND
+  ## the tip's reliable chain work plus the batch's claimed work reaches
+  ## minimumChainWork. This is the only case where a tip-extend may skip the
+  ## PRESYNC pipeline despite the cached-work comparison saying "low work"
+  ## (the 967057 livelock: cache wrong, chain fine).
+  ##
+  ## Core TryLowWorkHeadersSync (net_processing.cpp:2633) compares
+  ## chain_start->nChainWork + claimed work against GetAntiDoSWorkThreshold()
+  ## = max(near-tip work, MinimumChainWork()). With chain_start == the tip,
+  ## near-tip work (tip work minus 144 blocks) is always below tip work +
+  ## claimed work, so Core's test reduces to `>= MinimumChainWork()`. There
+  ## is no tip shortcut: a chain below minimumChainWork (REDOWNLOAD releasing
+  ## headers, restart mid-IBD) does not get its tip extended by cheap headers.
+  if headers.len == 0 or sm.headerChain.tipHeight <= 0:
+    return false
+  if headers[0].prevBlock != sm.headerChain.tip:
+    return false
+  let tipIdx = sm.headerChain.byHash.getOrDefault(sm.headerChain.tip, -1)
+  if tipIdx < 0:
+    return false
+  let work = sm.reliableChainWorkAt(tipIdx, sm.headerChain.tip) +
+             calculateClaimedHeadersWork(headers)
+  work >= sm.minimumChainWork
+
 proc tryLowWorkHeadersSync*(sm: SyncManager, peer: Peer,
                              chainStartHeight: int32,
                              chainStartHash: BlockHash,
@@ -1614,9 +1873,11 @@ proc tryLowWorkHeadersSync*(sm: SyncManager, peer: Peer,
     # hbrAntiDoS, and clearing them here is the silent drop that
     # livelocked mainnet at 967057 (301 headers, zero "processed
     # headers", 60s timeout on every peer). Let the caller process a
-    # tip-extend directly.
-    if headers.len > 0 and headers[0].prevBlock == sm.headerChain.tip and
-        sm.headerChain.tipHeight > 0:
+    # tip-extend directly -- but only when the tip's reliable chain work
+    # plus the claimed work reaches minimumChainWork. Unconditionally, any
+    # peer could extend a below-minimum chain with cheap headers (Core has
+    # no tip shortcut).
+    if sm.tipExtendMeetsMinimumChainWork(headers):
       return false
     warn "ignoring low-work headers (incomplete message)",
          peer = $peer, headers = headers.len, work = $totalWork,
@@ -1782,6 +2043,18 @@ proc cleanupPeerHeadersSync*(sm: SyncManager, peerId: int64) =
         sm.presyncBestWork = stats.work
         sm.presyncBestPeer = pid
 
+proc onPeerDisconnected*(sm: SyncManager, peer: Peer) {.gcsafe, raises: [].} =
+  ## Free this peer's per-peer header-sync state when it leaves PeerManager.
+  ## Mirrors Core PeerManagerImpl::FinalizeNode, which erases the Peer (and
+  ## with it m_headers_sync and m_num_unconnecting_headers_msgs) and its
+  ## m_headers_presync_stats entry, releasing m_headers_presync_bestpeer.
+  ## Without it the PRESYNC state of a peer that left mid-sync stayed in
+  ## memory for the life of the process: the keys hash address:port and
+  ## inbound peers use ephemeral ports, so the key is never seen again.
+  let peerId = getPeerId(peer)
+  sm.cleanupPeerHeadersSync(peerId)
+  sm.unconnectingHeaders.del(peerId)
+
 proc classifyHeaderBatch*(sm: SyncManager,
                           headers: seq[BlockHeader]): tuple[
                             routing: HeaderBatchRouting,
@@ -1846,11 +2119,16 @@ proc classifyHeaderBatch*(sm: SyncManager,
   # nimrod sums per-header proofs; on a snapshot-grafted chain (holes below
   # the tail) summing would count empty slots, so use the cached tip work
   # and subtract filled headers above the connect point.
+  let cachedConnect = sm.headerChain.cachedWorkAt(connectIdx)
   if connectIdx == int(sm.headerChain.tipHeight):
     result.connectWork = initUInt256(sm.headerChain.totalWork)
+  elif cachedConnect.isSome:
+    # chain_start->nChainWork, O(1): no per-message walk from genesis.
+    result.connectWork = initUInt256(cachedConnect.get())
   elif len(sm.headerChain.byHash) == sm.headerChain.headers.len:
     var startWork = initUInt256()
     for i in 0 .. connectIdx:
+      inc headerWorkEvals
       startWork = startWork + headerssync.getBlockProof(sm.headerChain.headers[i])
     result.connectWork = startWork
   else:
@@ -1859,6 +2137,7 @@ proc classifyHeaderBatch*(sm: SyncManager,
     while i > connectIdx:
       if i < sm.headerChain.hashes.len and
           sm.headerChain.byHash.getOrDefault(sm.headerChain.hashes[i], -1) == i:
+        inc headerWorkEvals
         w = w - headerssync.getBlockProof(sm.headerChain.headers[i])
       dec i
     result.connectWork = w
@@ -1869,28 +2148,39 @@ proc classifyHeaderBatch*(sm: SyncManager,
   let claimedWork = calculateClaimedHeadersWork(headers)
   let totalWork = result.connectWork + claimedWork
   let threshold = sm.getAntiDoSWorkThreshold()
-  # Tip-extending batch (connect point IS our current header tip) on a
-  # chain that already has height H>0: do not enter PRESYNC.
-  # PRESYNC protects a node that does not yet have a minimum-work chain
-  # (from-genesis). A node whose header tip is already above genesis is
-  # not that node — Core reads chain_start->nChainWork from CBlockIndex,
-  # which at the tip is the validated chain's work. nimrod's in-memory
-  # totalWork cache can be 0, quantised, or a different formula
-  # (calculateWork vs getBlockProof), so the comparison above mis-routes
-  # a tip-extend as hbrAntiDoS; tryLowWorkHeadersSync then silently
-  # drops a <2000 batch. Live 2026-09-17: 0675bde at 967057, 301 headers
-  # from public peers, zero "processed headers". b89aba8 summed
-  # getBlockProof and accepted. Grafted snapshot-boot (holes below the
-  # tail, tipHeight > 0) is the same shape. From-genesis (tipHeight==0,
-  # firstPrev==genesis==tip) still goes through the work comparison
-  # (W162).
-  if firstPrev == sm.headerChain.tip and sm.headerChain.tipHeight > 0:
-    result.routing = hbrDirect
-  elif totalWork < threshold:
-    result.routing = hbrAntiDoS
-  else:
+  if totalWork >= threshold:
     # Enough work already (or threshold == 0 on regtest): validate directly.
     result.routing = hbrDirect
+  elif sm.tipExtendMeetsMinimumChainWork(headers):
+    # Tip-extending batch whose cached-work comparison above says "low
+    # work" although the chain really has it. nimrod's in-memory totalWork
+    # cache can be 0, quantised, or a different formula (calculateWork vs
+    # getBlockProof); Core reads chain_start->nChainWork from CBlockIndex.
+    # Live 2026-09-17: 0675bde at 967057 mis-routed 301 tip-extending
+    # headers as hbrAntiDoS and tryLowWorkHeadersSync silently dropped them
+    # (b89aba8 summed getBlockProof and accepted). Re-check against the
+    # reliable work (dense GetBlockProof sum, or the persisted index row on
+    # a grafted snapshot chain) and route direct only if it reaches
+    # minimumChainWork. This used to be an unconditional tip shortcut taken
+    # BEFORE the work test, which let any peer extend a below-minimum chain
+    # (REDOWNLOAD releasing headers, restart mid-IBD) with cheap headers
+    # that skipped validateHeader's too-little-chainwork gate. Core has no
+    # tip shortcut (net_processing.cpp:2633). From-genesis (tipHeight==0)
+    # never takes this branch (W162).
+    result.routing = hbrDirect
+  else:
+    result.routing = hbrAntiDoS
+    # The caller seeds PRESYNC (HeadersSyncState's starting chain work) with
+    # connectWork; Core uses chain_start->nChainWork. At the tip connectWork
+    # came from the cache above, which may be zero or low (the 967057
+    # fault). A tip-extend reaching PRESYNC from a chain above genesis is
+    # new with the gate above; seeding it from a low cache would make an
+    # honest peer supply the whole minimum by itself and fail PRESYNC on
+    # every attempt. Use the reliable work when one is available.
+    if connectIdx == int(sm.headerChain.tipHeight):
+      let reliable = sm.reliableChainWorkAt(connectIdx, firstPrev)
+      if not reliable.isZero():
+        result.connectWork = reliable
 
 proc continuationLocator*(sm: SyncManager, lastHash: BlockHash):
     seq[array[32, byte]] =
@@ -2061,6 +2351,10 @@ proc truncateActiveHeaders(sm: SyncManager, toHeight: int32) =
         if sm.chainDb != nil and i > sm.chainTipHeight:
           sm.chainDb.deleteHeightIndexIf(i, h)
     dec i
+  if hc.cumWork.len == hc.headers.len:
+    hc.cumWork.setLen(int(toHeight) + 1)
+  else:
+    hc.cumWork.setLen(0)  # was not trusted; never let a cut make it look so
   hc.headers.setLen(int(toHeight) + 1)
   hc.hashes.setLen(int(toHeight) + 1)
   hc.tip = hc.hashes[toHeight]
@@ -2179,10 +2473,14 @@ proc reconcileActiveChain*(sm: SyncManager): bool {.gcsafe, raises: [].} =
         let idx = path[k]
         sm.headerChain.sideHeaders.del(idx.hash)
         let pos = sm.headerChain.headers.len
+        let cacheOk = sm.headerChain.cumWork.len == pos
         sm.headerChain.headers.add(idx.header)
         sm.headerChain.hashes.add(idx.hash)
         sm.headerChain.byHash[idx.hash] = pos
-        w = addWork(w, calculateWork(idx.header.bits))
+        let hw = calculateWork(idx.header.bits)
+        w = addWork(w, hw)
+        if cacheOk:
+          sm.headerChain.cumWork.add(addWork(sm.headerChain.cumWork[pos - 1], hw))
       if path.len > 0:
         sm.headerChain.tip = path[0].hash
         sm.headerChain.tipHeight = tipH
@@ -2259,9 +2557,13 @@ proc promoteBestValidSideBranch(sm: SyncManager) =
     let (h, sh) = branch[j]
     sm.headerChain.sideHeaders.del(h)
     let idx = sm.headerChain.headers.len
+    let cacheOk = sm.headerChain.cumWork.len == idx
     sm.headerChain.headers.add(sh.header)
     sm.headerChain.hashes.add(h)
     sm.headerChain.byHash[h] = idx
+    if cacheOk:
+      sm.headerChain.cumWork.add(addWork(sm.headerChain.cumWork[idx - 1],
+                                         calculateWork(sh.header.bits)))
   sm.headerChain.totalWork = cand.totalWork
   sm.headerChain.tip = branch[0].hash
   sm.headerChain.tipHeight = cand.height
@@ -2439,6 +2741,11 @@ type ForkHeaderOutcome* = enum
                     ## OUR index.  The header is NOT known-invalid — caller
                     ## drops it, asks for the bridging headers, and applies
                     ## NO peer penalty.  Our gap is not peer misbehaviour.
+  fhoBadHeader      ## time-too-old / time-timewarp-attack / bad-version
+                    ## (Core BLOCK_INVALID_HEADER, validation.cpp:4092-4118);
+                    ## the header IS invalid — caller bans
+  fhoTimeTooNew     ## time-too-new (Core BLOCK_TIME_FUTURE, :4108): not stored,
+                    ## and, as in Core (net_processing.cpp:1943), not punished
 
 proc acceptForkHeader*(sm: SyncManager, header: BlockHeader,
                        hash: BlockHash,
@@ -2452,6 +2759,12 @@ proc acceptForkHeader*(sm: SyncManager, header: BlockHeader,
   ##   * no resolvable parent      -> fhoNotFork (caller falls back to ban)
   ##   * nBits != required         -> fhoBadDiffbits (ban)
   ##   * required not computable   -> fhoCannotEvaluate (drop, NO penalty)
+  ##   * time-too-old, BIP94 timewarp, bad-version -> fhoBadHeader (ban)
+  ##   * time-too-new              -> fhoTimeTooNew (drop, NO penalty)
+  ##   * MTP window not resolvable -> fhoCannotEvaluate (drop, NO penalty)
+  ##
+  ## The time and version gates (Core validation.cpp:4092-4118) read the
+  ## fork's OWN parent and an MTP walked along its own prev pointers.
   ##
   ## W168: the bad-diffbits gate was previously ABSENT from this arm on every
   ## network.  The original design note here claimed Core defers the contextual
@@ -2491,8 +2804,10 @@ proc acceptForkHeader*(sm: SyncManager, header: BlockHeader,
   # Parent must resolve to a KNOWN below-tip ancestor (active chain or an
   # already-stored fork header).  If it does not, this is not a recognisable
   # competing branch — let the caller fall back to its unlinked-header ban.
-  let parent = sm.headerChain.resolveParentWork(header.prevBlock)
-  if parent.isNone:
+  # Existence only: the parent's cumulative work is not needed until the
+  # header has passed bad-diffbits (Core: ContextualCheckBlockHeader runs
+  # before AddToBlockIndex sums nChainWork).
+  if not sm.headerChain.hasAnyHeader(header.prevBlock):
     return fhoNotFork
 
   # Gate 1 — bad-diffbits (Core validation.cpp:4086-4089), run for fork headers
@@ -2508,12 +2823,28 @@ proc acceptForkHeader*(sm: SyncManager, header: BlockHeader,
   of dboUnevaluable:
     return fhoCannotEvaluate
 
+  let parent = sm.headerChain.resolveParentWork(header.prevBlock)
+  if parent.isNone:
+    return fhoNotFork
   let p = parent.get()
   let forkHeight = p.height + 1
   # Cumulative work = parent.totalWork + this header's work, on the SAME
   # canonical work path (calculateWork/addWork) that builds the active chain's
   # totalWork, so the two are directly comparable (Core nChainWork parity).
   let cumWork = addWork(p.totalWork, calculateWork(header.bits))
+
+  # Gates 2-5 of ContextualCheckBlockHeader (Core validation.cpp:4092-4118),
+  # against this candidate's own parent and its own MTP window.  Nothing has
+  # been stored yet, so a rejection leaves no sideHeaders entry and no DB row.
+  let parentHdr = sm.headerChain.lookupHeaderByHash(header.prevBlock)
+  let forkMtp = sm.headerChain.medianTimePastByAncestry(header.prevBlock)
+  if parentHdr.isNone or forkMtp.isNone:
+    return fhoCannotEvaluate
+  case checkHeaderContext(header, forkHeight, parentHdr.get().header,
+                          header.prevBlock, forkMtp.get(), sm.params)
+  of hcoOk: discard
+  of hcoTimeTooNew: return fhoTimeTooNew
+  of hcoTimeTooOld, hcoTimewarp, hcoBadVersion: return fhoBadHeader
 
   sm.headerChain.sideHeaders[hash] = SideHeader(
     header: header,
@@ -2779,9 +3110,11 @@ proc handleHeaders*(sm: SyncManager, peer: Peer,
         # which is exactly the reorg-drop blocker (a heavier branch forking
         # below the tip got the honest peer disconnected and the node stuck).
         #
-        # acceptForkHeader runs PoW + parent-exists + cumulative-work only
-        # (Core AcceptBlockHeader; contextual MTP/retarget deferred to the body
-        # path) and stores the header to sideHeaders + a bsHeaderOnly DB row.
+        # acceptForkHeader runs PoW + parent-exists + the full
+        # ContextualCheckBlockHeader set (bad-diffbits, time-too-old, BIP94
+        # timewarp, time-too-new, bad-version) against the fork's own
+        # ancestry, as Core AcceptBlockHeader does (validation.cpp:4224), and
+        # only then stores the header to sideHeaders + a bsHeaderOnly DB row.
         # It returns fhoNotFork when the parent is UNKNOWN — i.e. a true
         # unlinked header — in which case we fall through to the original ban.
         # PoW-invalid forks (fhoBadPow) are ALSO banned: genuine-bad rejection
@@ -2805,7 +3138,14 @@ proc handleHeaders*(sm: SyncManager, peer: Peer,
                peer = $peer, prevBlock = $header.prevBlock
           await sm.requestHeaders(peer)
           return
-        of fhoNotFork, fhoBadPow, fhoBadDiffbits:
+        of fhoTimeTooNew:
+          # Core BLOCK_TIME_FUTURE: the header may become valid later, so it
+          # is dropped without a penalty (net_processing.cpp:1943).  Like
+          # Core, stop at the first header that fails.
+          info "fork header timestamp too far in future — dropped",
+               peer = $peer, hash = $hash
+          return
+        of fhoNotFork, fhoBadPow, fhoBadDiffbits, fhoBadHeader:
           # Genuine unlinked/orphan header or PoW-invalid fork: ban as before.
           warn "received unlinked header", peer = $peer,
                expected = $prevHashOpt.get(), got = $header.prevBlock,
@@ -2861,19 +3201,8 @@ proc handleHeaders*(sm: SyncManager, peer: Peer,
       sm.state = ssIdle
       return
 
-    # Add header to chain
-    let idx = sm.headerChain.headers.len
-    sm.headerChain.headers.add(header)
-    sm.headerChain.hashes.add(hash)
-    sm.headerChain.byHash[hash] = idx
-
-    # Update chain work
-    let headerWork = calculateWork(header.bits)
-    sm.headerChain.totalWork = addWork(sm.headerChain.totalWork, headerWork)
-
-    # Update tip
-    sm.headerChain.tip = hash
-    sm.headerChain.tipHeight = expectedHeight
+    # Add header to chain (seq, hash index, cumulative work, work cache, tip)
+    sm.headerChain.appendActiveHeader(header, hash, expectedHeight)
     sm.headerTip = hash
     sm.headerTipHeight = expectedHeight
 
@@ -4585,17 +4914,8 @@ proc processHeaders*(sync: BlockSync, headers: seq[BlockHeader]): int =
     if not valid:
       continue
 
-    # Add to chain
-    let idx = sync.headerChain.headers.len
-    sync.headerChain.headers.add(header)
-    sync.headerChain.hashes.add(hash)
-    sync.headerChain.byHash[hash] = idx
-
-    let headerWork = calculateWork(header.bits)
-    sync.headerChain.totalWork = addWork(sync.headerChain.totalWork, headerWork)
-
-    sync.headerChain.tip = hash
-    sync.headerChain.tipHeight = expectedHeight
+    # Add to chain (seq, hash index, cumulative work, work cache, tip)
+    sync.headerChain.appendActiveHeader(header, hash, expectedHeight)
     sync.headerTip = hash
     sync.headerTipHeight = expectedHeight
 

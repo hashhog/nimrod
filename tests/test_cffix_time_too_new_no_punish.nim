@@ -46,7 +46,7 @@ proc buildHeaderChain(startHash: BlockHash, startTime: uint32,
   var ts = startTime
   for i in 0 ..< count:
     ts += 600
-    var hdr = BlockHeader(version: 1, prevBlock: prev,
+    var hdr = BlockHeader(version: 4, prevBlock: prev,
                           merkleRoot: default(array[32, byte]),
                           timestamp: ts, bits: 0x207fffff'u32, nonce: 0)
     mine(hdr)
@@ -120,8 +120,9 @@ proc setup300(ip: string): Fixture =
   doAssert not result.pm.isBanned(ip), "fixture must start with an empty ban list"
 
 proc tipExtension(f: Fixture, timestamp: uint32,
-                  bits = 0x207fffff'u32): BlockHeader =
-  result = BlockHeader(version: 1, prevBlock: hashOf(f.chainA[^1]),
+                  bits = 0x207fffff'u32,
+                  version: int32 = 4): BlockHeader =
+  result = BlockHeader(version: version, prevBlock: hashOf(f.chainA[^1]),
                        merkleRoot: default(array[32, byte]),
                        timestamp: timestamp, bits: bits, nonce: 0)
   mine(result)

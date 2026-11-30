@@ -1288,8 +1288,11 @@ proc standardScriptVerifyFlags*(consensusFlags: set[ScriptFlags]): set[ScriptFla
   result.incl(sfLowS)
   result.incl(sfDiscourageUpgradableWitnessProgram)
   result.incl(sfWitnessPubkeyType)
-  # sfConstScriptCode — not modelled separately in nimrod interpreter (treated
-  # as mandatory under BIP-143).
+  # SCRIPT_VERIFY_CONST_SCRIPTCODE (policy only): in BASE script it rejects
+  # any OP_CODESEPARATOR, even unexecuted, and a signature that
+  # FindAndDelete finds in the scriptCode (interpreter.cpp:474-476, :330-332,
+  # :1146-1148).
+  result.incl(sfConstScriptCode)
   result.incl(sfDiscourageUpgradableTaprootVersion)
   result.incl(sfDiscourageOpSuccess)
   result.incl(sfDiscourageUpgradablePubkeyType)
@@ -1754,6 +1757,9 @@ proc acceptTransactionWithArgs*(mp: Mempool, tx: Transaction,
         let parentOutput = parentEntry.tx.outputs[input.prevOut.vout]
         allSpks[inputIdx] = parentOutput.scriptPubKey
         allAmounts[inputIdx] = parentOutput.value
+    # Core PrecomputedTransactionData (ws.m_precomputed_txdata): the
+    # whole-tx sighash digests are hashed once here, not once per signature.
+    var txdata = initPrecomputedTxData(tx, allAmounts, allSpks)
     for inputIdx, input in tx.inputs:
       let scriptPubKey = allSpks[inputIdx]
       let amount = allAmounts[inputIdx]
@@ -1762,11 +1768,11 @@ proc acceptTransactionWithArgs*(mp: Mempool, tx: Transaction,
         witness = tx.witnesses[inputIdx]
       let verified = verifyScript(
         input.scriptSig, scriptPubKey, tx, inputIdx, amount, flags, witness,
-        allAmounts, allSpks)
+        allAmounts, allSpks, addr txdata)
       if not verified:
         let se = verifyScriptWithError(
           input.scriptSig, scriptPubKey, tx, inputIdx, amount, flags, witness,
-          allAmounts, allSpks)
+          allAmounts, allSpks, addr txdata)
         # Core's ScriptError starts as SCRIPT_ERR_UNKNOWN_ERROR ("unknown
         # error"); keep that if the error-reporting twin disagrees.
         let errText = if se == seOk: "unknown error"
