@@ -138,6 +138,9 @@ type
     numVerifyWorkers*: int ## Thread pool size for parallel script verify (0 = auto)
     # Out-of-order block buffer (blocks received ahead of chainTip)
     receivedBlocks*: Table[int32, Block]                    ## height -> block buffer
+    receivedBlockSizes*: Table[int32, int]                  ## height -> serialized byte size
+    receivedBlockBytes*: int                                ## total buffered serialized bytes
+    maxReceivedBlockBytes*: int                             ## byte ceiling on receivedBlocks
     requestedHashes*: HashSet[BlockHash]                    ## hashes currently in-flight
     fetchRequested*: HashSet[BlockHash]  ## getblockfrompeer getdata sent, body not yet seen
     # Per-peer counter of consecutive unconnecting-headers messages.
@@ -227,6 +230,7 @@ type
 const
   MaxHeadersPerRequest* = 2000
   MaxBlocksInFlight* = 512
+  MaxReceivedBlockBytes* = 256 * 1024 * 1024  ## 256 MiB ceiling on buffered out-of-order block bytes
   SyncTimeoutSeconds* = 60
 
   ## Bitcoin Core's MAX_NUM_UNCONNECTING_HEADERS_MSGS
@@ -306,6 +310,69 @@ proc `chainTipHeight=`*(sm: SyncManager, h: int32) {.inline.} =
   if sm.chainState == nil: sm.chainTipHeightNoState = h
 
 proc reconcileActiveChain*(sm: SyncManager): bool {.gcsafe, raises: [].}
+
+# =============================================================================
+# Out-of-order block buffer byte accounting
+# =============================================================================
+
+proc compactSizeLen(v: uint64): int {.inline, gcsafe, raises: [].} =
+  if v < 0xFD'u64: 1
+  elif v <= 0xFFFF'u64: 3
+  elif v <= 0xFFFFFFFF'u64: 5
+  else: 9
+
+proc serializedBlockBytes*(blk: Block): int {.gcsafe, raises: [].} =
+  ## Exact wire-serialized byte size of `blk` (including witness data),
+  ## matching `serialize(blk).len` without allocating a temporary buffer.
+  result = 80 + compactSizeLen(uint64(blk.txs.len))
+  for tx in blk.txs:
+    let hasWitness = tx.isSegwit()
+    result += 4 # version
+    if hasWitness:
+      result += 2 # segwit marker + flag
+    result += compactSizeLen(uint64(tx.inputs.len))
+    for inp in tx.inputs:
+      result += 40 + compactSizeLen(uint64(inp.scriptSig.len)) + inp.scriptSig.len
+    result += compactSizeLen(uint64(tx.outputs.len))
+    for outp in tx.outputs:
+      result += 8 + compactSizeLen(uint64(outp.scriptPubKey.len)) + outp.scriptPubKey.len
+    if hasWitness:
+      for i in 0 ..< tx.inputs.len:
+        if i < tx.witnesses.len:
+          result += compactSizeLen(uint64(tx.witnesses[i].len))
+          for item in tx.witnesses[i]:
+            result += compactSizeLen(uint64(item.len)) + item.len
+        else:
+          result += 1 # compactSize(0)
+    result += 4 # lockTime
+
+proc receivedBlocksBudget*(sm: SyncManager): int {.inline, gcsafe, raises: [].} =
+  if sm.maxReceivedBlockBytes > 0: sm.maxReceivedBlockBytes
+  else: MaxReceivedBlockBytes
+
+proc receivedBlocksAtCap*(sm: SyncManager): bool {.inline, gcsafe, raises: [].} =
+  sm.receivedBlockBytes >= sm.receivedBlocksBudget()
+
+proc addReceivedBlock(sm: SyncManager, height: int32, blk: Block,
+                      sizeBytes: int) {.gcsafe, raises: [].} =
+  let prev = sm.receivedBlockSizes.getOrDefault(height, 0)
+  if prev > 0:
+    sm.receivedBlockBytes = max(0, sm.receivedBlockBytes - prev)
+  sm.receivedBlocks[height] = blk
+  sm.receivedBlockSizes[height] = sizeBytes
+  sm.receivedBlockBytes += sizeBytes
+
+proc delReceivedBlock(sm: SyncManager, height: int32) {.gcsafe, raises: [].} =
+  let prev = sm.receivedBlockSizes.getOrDefault(height, 0)
+  if prev > 0:
+    sm.receivedBlockBytes = max(0, sm.receivedBlockBytes - prev)
+  sm.receivedBlockSizes.del(height)
+  sm.receivedBlocks.del(height)
+
+proc clearReceivedBlocks(sm: SyncManager) {.gcsafe, raises: [].} =
+  sm.receivedBlocks.clear()
+  sm.receivedBlockSizes.clear()
+  sm.receivedBlockBytes = 0
 
 # =============================================================================
 # 256-bit arithmetic for proof of work calculations
@@ -1291,6 +1358,9 @@ proc newSyncManager*(pm: PeerManager, chainDb: ChainDb,
     # stale "Will be set from chainstate" comment but nothing ever set it.)
     minimumChainWork: initUInt256(params.minimumChainWork),
     receivedBlocks: initTable[int32, Block](),
+    receivedBlockSizes: initTable[int32, int](),
+    receivedBlockBytes: 0,
+    maxReceivedBlockBytes: MaxReceivedBlockBytes,
     requestedHashes: initHashSet[BlockHash](),
     unconnectingHeaders: initTable[int64, int](),
     headerTipRepairAt: -1'i32,
@@ -2493,7 +2563,7 @@ proc reconcileActiveChain*(sm: SyncManager): bool {.gcsafe, raises: [].} =
         if ht > f:
           drop.add(ht)
       for ht in drop:
-        sm.receivedBlocks.del(ht)
+        sm.delReceivedBlock(ht)
         sm.pendingBlocks = max(0, sm.pendingBlocks - 1)
       if sm.headerChain.headers.len > 0:
         sm.chainState.updateBestHeaderInfo(
@@ -2607,7 +2677,7 @@ proc invalidChainFound*(sm: SyncManager, hash: BlockHash) =
     if BlockHash(doubleSha256(serialize(b.header))) in dead:
       drop.add(ht)
   for ht in drop:
-    sm.receivedBlocks.del(ht)
+    sm.delReceivedBlock(ht)
     sm.pendingBlocks = max(0, sm.pendingBlocks - 1)
   if truncateTo >= 0:
     sm.truncateActiveHeaders(max(truncateTo, sm.chainTipHeight))
@@ -3443,12 +3513,20 @@ proc requestBlocks*(sm: SyncManager, peer: Peer) {.async.} =
 
   # Find blocks we need (headers we have but blocks we don't)
   var invHeights: seq[int32]   # parallel to inventory; -1 = fork body (any peer)
-  var height = sm.chainTipHeight + 1
+  let nextHeight = sm.chainTipHeight + 1
+  let bufferByteCapped = sm.receivedBlocksAtCap()
+  var height = nextHeight
   var storedSkipped = 0
   var noHeaderHash = 0
 
   while height <= sm.headerTipHeight and height <= maxAvail and
-        sm.pendingBlocks + inventory.len < MaxBlocksInFlight:
+        (sm.pendingBlocks + inventory.len < MaxBlocksInFlight or
+         (height == nextHeight and inventory.len == 0)):
+    # Once buffered out-of-order block bytes reach the cap, pause new
+    # higher-height getdata requests while still allowing tip + 1 so sync
+    # can never deadlock on a full buffer.
+    if bufferByteCapped and height > nextHeight:
+      break
     let hashOpt = sm.headerChain.getHashByHeight(height)
     if hashOpt.isSome:
       let hash = hashOpt.get()
@@ -3572,15 +3650,25 @@ proc requestBlocks*(sm: SyncManager, peer: Peer) {.async.} =
     # was never going to re-derive.  A downloader that declines to download
     # while it is behind must say so.
     if sm.chainTipHeight < sm.headerTipHeight:
-      warn "block download idle with an OPEN GAP — nothing enqueued",
-           chainTipHeight = sm.chainTipHeight,
-           headerTipHeight = sm.headerTipHeight,
-           gap = sm.headerTipHeight - sm.chainTipHeight,
-           pendingBlocks = sm.pendingBlocks,
-           bodyOnDiskSkipped = storedSkipped,
-           headerHashMissing = noHeaderHash,
-           inFlight = sm.requestedHashes.len,
-           buffered = sm.receivedBlocks.len
+      if bufferByteCapped and sm.requestedHashes.len > 0:
+        debug "block download paused at receivedBlocks byte cap while next height is in flight",
+              chainTipHeight = sm.chainTipHeight,
+              headerTipHeight = sm.headerTipHeight,
+              buffered = sm.receivedBlocks.len,
+              bufferedBytes = sm.receivedBlockBytes,
+              maxBufferedBytes = sm.receivedBlocksBudget(),
+              inFlight = sm.requestedHashes.len
+      else:
+        warn "block download idle with an OPEN GAP — nothing enqueued",
+             chainTipHeight = sm.chainTipHeight,
+             headerTipHeight = sm.headerTipHeight,
+             gap = sm.headerTipHeight - sm.chainTipHeight,
+             pendingBlocks = sm.pendingBlocks,
+             bodyOnDiskSkipped = storedSkipped,
+             headerHashMissing = noHeaderHash,
+             inFlight = sm.requestedHashes.len,
+             buffered = sm.receivedBlocks.len,
+             bufferedBytes = sm.receivedBlockBytes
     return
 
   # Fork bodies go to the peer that announced the fork, when we know one.
@@ -4209,7 +4297,7 @@ proc drainBlockBuffer(sm: SyncManager) =
     # reconcile to drop or the side-branch arm to take on re-delivery.
     if blk.header.prevBlock != sm.chainTip:
       break
-    sm.receivedBlocks.del(nextHeight)
+    sm.delReceivedBlock(nextHeight)
     sm.pendingBlocks = max(0, sm.pendingBlocks - 1)
     let bhash = BlockHash(doubleSha256(serialize(blk.header)))
     let src = sm.blockSource.getOrDefault(bhash, nil)
@@ -4634,10 +4722,19 @@ proc processBlock*(sm: SyncManager, peer: Peer, blk: Block): bool =
     if int32(blockHeight) in sm.receivedBlocks:
       sm.pendingBlocks = max(0, sm.pendingBlocks - 1)
       return false
-    sm.receivedBlocks[int32(blockHeight)] = blk
+    let blkBytes = serializedBlockBytes(blk)
+    if sm.receivedBlocksAtCap():
+      sm.pendingBlocks = max(0, sm.pendingBlocks - 1)
+      debug "dropped out-of-order block: receivedBlocks byte cap reached",
+            height = blockHeight, expectedHeight = expectedHeight,
+            blockBytes = blkBytes, bufferedBytes = sm.receivedBlockBytes,
+            maxBufferedBytes = sm.receivedBlocksBudget()
+      return false
+    sm.addReceivedBlock(int32(blockHeight), blk, blkBytes)
     sm.noteBlockSource(hash, peer)
     trace "buffered out-of-order block", height = blockHeight,
-          expectedHeight = expectedHeight, buffered = sm.receivedBlocks.len
+          expectedHeight = expectedHeight, buffered = sm.receivedBlocks.len,
+          bufferedBytes = sm.receivedBlockBytes
     # Reset sync timer: a valid block arrived, so we ARE making progress even if
     # it can't connect yet.  Without this reset the 60-second timeout fires
     # whenever blocks arrive out-of-order (the normal case with 9 parallel peers),
@@ -4706,7 +4803,7 @@ proc handleHeadersSyncTimeout*(sm: SyncManager) {.raises: [CatchableError].} =
   sm.blockQueue.clear()
   sm.requestedHashes.clear()
   sm.blocksInFlight.clear()
-  sm.receivedBlocks.clear()
+  sm.clearReceivedBlocks()
   discard sm.reconcileActiveChain()
   discard sm.reconcileHeaderTip()
   discard sm.connectStoredBlocks()
@@ -4810,8 +4907,20 @@ proc syncLoop*(sm: SyncManager) {.async.} =
         let c = sm.headerChain.heaviestSideTip()
         c.isSome and compareWork(c.get().totalWork, sm.headerChain.totalWork) > 0
 
-      # Request blocks if needed
-      if sm.pendingBlocks < MaxBlocksInFlight div 2 and
+      # Request blocks if needed. Always allow requestBlocks when tip + 1 is
+      # neither buffered nor in-flight so a full out-of-order buffer (by count
+      # or bytes) can never stall waiting for nextHeight.
+      let nextHeightMissing = block:
+        if sm.chainTipHeight < sm.headerTipHeight:
+          let nh = sm.chainTipHeight + 1
+          let ho = sm.headerChain.getHashByHeight(nh)
+          ho.isSome and nh notin sm.receivedBlocks and ho.get() notin sm.requestedHashes
+        else:
+          false
+      let wantMoreBlocks =
+        nextHeightMissing or heavierFork or
+        (sm.pendingBlocks < MaxBlocksInFlight div 2 and not sm.receivedBlocksAtCap())
+      if wantMoreBlocks and
          (sm.chainTipHeight < sm.headerTipHeight or heavierFork):
         await sm.requestBlocks(peer)
 
