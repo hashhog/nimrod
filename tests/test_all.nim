@@ -280,6 +280,7 @@ const IncludedTests = [
   "test_signrawtransactionwithwallet",
   "test_sigop",
   "test_sigop_truncated_push",
+  "test_cffix_precomputed_sighash",
   "test_snapshot",
   "test_snapshot_header_boot",
   "test_softforks_bridge",
