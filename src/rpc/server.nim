@@ -5589,7 +5589,7 @@ proc handleSubmitPackage(rpc: RpcServer, params: JsonNode): JsonNode =
       if not isHexStr(txHex):
         raise newRpcError(RpcDeserializationError, "TX decode failed")
       let txBytes = hexToBytes(txHex)
-      let tx = deserializeTransaction(txBytes)
+      let tx = deserializeTransactionExact(txBytes)
       txns.add(tx)
     except RpcError:
       raise
