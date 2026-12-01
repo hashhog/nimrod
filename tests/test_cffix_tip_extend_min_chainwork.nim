@@ -39,9 +39,9 @@ import ../src/crypto/hashing
 proc hashOf(h: BlockHeader): BlockHash =
   BlockHash(doubleSha256(serialize(h)))
 
-proc mineHeader(prev: BlockHash, ts: uint32): BlockHeader =
+proc mineHeader(prev: BlockHash, ts: uint32, version: int32 = 4): BlockHeader =
   result = BlockHeader(
-    version: 1,
+    version: version,
     prevBlock: prev,
     merkleRoot: default(array[32, byte]),
     timestamp: ts,
@@ -306,3 +306,39 @@ suite "cffix tip-extend min chainwork: tip-extending headers clear the minimumCh
       waitFor sm.handleHeaders(peer, one)
       check sm.headerChain.tipHeight == 6
 
+  test "interaction (#76 + #85): hbrDirect tip-extend at height 6 rejects obsolete version 1 (bad-version) and accepts version 4":
+    withDenseChain("ctl_bip65_version", 5):
+      check sm.minimumChainWork.isZero()
+      let tip = sm.headerChain.tip
+      let ts6 = headers[^1].timestamp + 600
+
+      # Obsolete version 1 at height 6 (regtest BIP65Height == 1):
+      # classifyHeaderBatch routes hbrDirect because minimumChainWork is zero,
+      # but checkHeaderContext rejects it with bad-version and tipHeight stays 5.
+      let badHdr = mineHeader(tip, ts6, version = 1)
+      let badHash = hashOf(badHdr)
+      check sm.classifyHeaderBatch(@[badHdr]).routing == hbrDirect
+      let badVal = validateHeader(badHdr, sm.headerChain, 6'i32, params,
+                                  minPowChecked = true)
+      check not badVal.valid
+      check badVal.error == HeaderErrBadVersion
+      waitFor sm.handleHeaders(peer, @[badHdr])
+      check sm.headerChain.tipHeight == 5
+      check sm.headerChain.tip == tip
+      check badHash notin sm.headerChain.byHash
+      check cdb.getBlockHashByHeight(6).isNone
+
+      # Compliant BIP-65 version 4 header at height 6 from a fresh peer
+      # passes contextual checks and advances tipHeight to 6.
+      let peer2 = readyPeer("127.0.0.2", 8333, params, 10'i32)
+      sm.peerManager.peers[peerKeyOf(peer2)] = peer2
+      let goodHdr = mineHeader(tip, ts6, version = 4)
+      let goodHash = hashOf(goodHdr)
+      check sm.classifyHeaderBatch(@[goodHdr]).routing == hbrDirect
+      let goodVal = validateHeader(goodHdr, sm.headerChain, 6'i32, params,
+                                   minPowChecked = true)
+      check goodVal.valid
+      waitFor sm.handleHeaders(peer2, @[goodHdr])
+      check sm.headerChain.tipHeight == 6
+      check sm.headerChain.tip == goodHash
+      check cdb.getBlockHashByHeight(6).isSome
