@@ -291,6 +291,7 @@ const IncludedTests = [
   "test_storage",
   "test_storage_flat_file_blocks",
   "test_strict_tx_decode",
+  "test_decodetx_witness_first_sanity",
   "test_submitblock_failed_connect_invalid_tip",
   "test_submitblock_prevblk_token",
   "test_submitblock_assumevalid_gate",

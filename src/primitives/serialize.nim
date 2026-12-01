@@ -411,38 +411,121 @@ proc deserializeTransactionLegacyForced*(data: seq[byte]): Transaction =
   result.lockTime = r.readUint32LE()
   result.witnesses = newSeq[seq[seq[byte]]](result.inputs.len)
 
+proc hasValidScriptOps*(script: openArray[byte]): bool =
+  ## Mirrors Bitcoin Core's CScript::HasValidOps() (src/script/script.cpp:299-310)
+  ## and GetScriptOp (src/script/script.cpp:312-362).
+  ## Rejects truncated pushes, push elements > MAX_SCRIPT_ELEMENT_SIZE (520),
+  ## and opcodes > MAX_OPCODE (OP_NOP10 = 0xb9, src/script/script.h:216).
+  const
+    MaxScriptElementSize = 520'u32
+    MaxOpcode = 0xb9'u8  # OP_NOP10
+  var pos = 0
+  let n = script.len
+  while pos < n:
+    let opcode = script[pos]
+    inc pos
+    if opcode <= 0x4e'u8:  # OP_PUSHDATA4
+      var pushLen: uint32
+      if opcode < 0x4c'u8:  # direct push 0x00..0x4b
+        pushLen = uint32(opcode)
+      elif opcode == 0x4c'u8:  # OP_PUSHDATA1
+        if n - pos < 1:
+          return false
+        pushLen = uint32(script[pos])
+        inc pos
+      elif opcode == 0x4d'u8:  # OP_PUSHDATA2
+        if n - pos < 2:
+          return false
+        pushLen = uint32(script[pos]) or (uint32(script[pos + 1]) shl 8)
+        pos += 2
+      else:  # 0x4e OP_PUSHDATA4
+        if n - pos < 4:
+          return false
+        pushLen = uint32(script[pos]) or
+                  (uint32(script[pos + 1]) shl 8) or
+                  (uint32(script[pos + 2]) shl 16) or
+                  (uint32(script[pos + 3]) shl 24)
+        pos += 4
+      if uint64(n - pos) < uint64(pushLen):
+        return false
+      if pushLen > MaxScriptElementSize:
+        return false
+      pos += int(pushLen)
+    elif opcode > MaxOpcode:
+      return false
+  true
+
+proc checkTxScriptsSanity*(tx: Transaction): bool =
+  ## Mirrors Bitcoin Core's CheckTxScriptsSanity (src/core_io.cpp:136-154).
+  ## Coinbase inputs carry arbitrary bytes in scriptSig and are skipped;
+  ## a 0-input tx is NOT coinbase (CTransaction::IsCoinBase requires
+  ## vin.size() == 1 && vin[0].prevout.IsNull()).
+  const ZeroTxId = TxId(default(array[32, byte]))
+  let isCb = tx.inputs.len == 1 and
+             tx.inputs[0].prevOut.txid == ZeroTxId and
+             tx.inputs[0].prevOut.vout == 0xFFFF_FFFF'u32
+  if not isCb:
+    for inp in tx.inputs:
+      if inp.scriptSig.len > MaxScriptSizeBytes or not hasValidScriptOps(inp.scriptSig):
+        return false
+  for outp in tx.outputs:
+    if outp.scriptPubKey.len > MaxScriptSizeBytes or not hasValidScriptOps(outp.scriptPubKey):
+      return false
+  true
+
 proc deserializeTransactionExact*(data: seq[byte], tryWitness = true,
                                   tryNoWitness = true): Transaction =
-  ## Core's DecodeTx (bitcoin-core/src/core_read.cpp): a hex tx is accepted only
-  ## if a parse CONSUMES THE WHOLE STREAM. Core tries TX_NO_WITNESS first, then
-  ## TX_WITH_WITNESS, each gated by try_no_witness / try_witness (the
-  ## `iswitness` RPC argument forces one mode). Trailing bytes after a complete
-  ## tx therefore fail the decode ("TX decode failed") instead of being ignored,
-  ## which is what plain deserializeTransaction does.
+  ## Core's DecodeTx (bitcoin-core/src/core_io.cpp:156-225): a hex tx is
+  ## accepted only if a parse CONSUMES THE WHOLE STREAM. Core tries
+  ## TX_WITH_WITNESS first (when tryWitness), returning immediately if it
+  ## passes CheckTxScriptsSanity; then tries TX_NO_WITNESS (when tryNoWitness),
+  ## returning it if it passes CheckTxScriptsSanity. When neither passes
+  ## sanity, Core breaks ties in favor of TX_WITH_WITNESS, then TX_NO_WITNESS.
   ## Raises SerializationError when no permitted parse consumes every byte.
+  var
+    txExtended, txLegacy: Transaction
+    okExtended = false
+    okLegacy = false
+
+  if tryWitness:
+    try:
+      var r = BinaryReader(data: data, pos: 0)
+      txExtended = r.readTransaction()
+      if r.pos == data.len:
+        okExtended = true
+    except CatchableError:
+      okExtended = false
+
+  if okExtended and checkTxScriptsSanity(txExtended):
+    return txExtended
+
   if tryNoWitness:
     try:
       var r = BinaryReader(data: data, pos: 0)
-      result.version = r.readInt32LE()
+      txLegacy.version = r.readInt32LE()
       let inputCount = r.readCompactSize()
       for i in 0 ..< int(inputCount):
-        result.inputs.add(r.readTxIn())
+        txLegacy.inputs.add(r.readTxIn())
       let outputCount = r.readCompactSize()
       for i in 0 ..< int(outputCount):
-        result.outputs.add(r.readTxOut())
-      result.lockTime = r.readUint32LE()
+        txLegacy.outputs.add(r.readTxOut())
+      txLegacy.lockTime = r.readUint32LE()
       # witnesses stays empty, as in readTransaction's legacy path: a non-empty
       # witnesses seq makes serialize() emit the segwit marker/flag.
       if r.pos == data.len:
-        return
+        okLegacy = true
     except CatchableError:
-      discard
-    result = Transaction()
-  if tryWitness:
-    var r = BinaryReader(data: data, pos: 0)
-    result = r.readTransaction()
-    if r.pos == data.len:
-      return
+      okLegacy = false
+
+  if okLegacy and checkTxScriptsSanity(txLegacy):
+    return txLegacy
+
+  if okExtended:
+    return txExtended
+
+  if okLegacy:
+    return txLegacy
+
   raise newException(SerializationError, "TX decode failed")
 
 proc deserializeBlockHeader*(data: seq[byte]): BlockHeader =
