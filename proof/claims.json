@@ -58,8 +58,8 @@
   },
   "provenance": {
     "files": ["provenance.txt", "assemble.sh", "check-pin.sh", "on-promote.sh"],
-    "binary_sha256": "5ff05fdca7676313c7efe9eedfee99653a23a4a591d425bfe39b3cd58551ea83",
+    "binary_sha256": "6b249abea2d2e45b9f60fb16351b05626ccb19925d47b1f17cb09e372fd76560",
     "toolchain": "Nim 2.2.8 / nimble 0.20.1",
-    "parent_commit": "34cd8bb2ba715e4969222a6fc9c0154e0e640cf8"
+    "parent_commit": "c8778d4072d1060a5ea294dea6d148f1b7eee9b9"
   }
 }

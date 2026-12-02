@@ -1,25 +1,25 @@
 # Provenance — nimrod proof bundle
-assembled_utc: 2026-11-24T16:50:20Z
+assembled_utc: 2026-12-01T19:24:25Z
 repo: https://github.com/hashhog/nimrod
 branch: master
-commit: 34cd8bb2ba715e4969222a6fc9c0154e0e640cf8
-commit_short: 34cd8bb2ba71
-subject: Merge pull request #60 from hashhog/claude/cffix-nimrod-reorg-in-belowout-value-checks
+commit: c8778d4072d1060a5ea294dea6d148f1b7eee9b9
+commit_short: c8778d4072d1
+subject: Merge pull request #109 from hashhog/claude/fix-nimrod-tip-extend-test-bip65-version
 tree_clean: NO
 binary: /home/work/hashhog/deploy/nimrod/nimrod
-binary_sha256: 5ff05fdca7676313c7efe9eedfee99653a23a4a591d425bfe39b3cd58551ea83
+binary_sha256: 6b249abea2d2e45b9f60fb16351b05626ccb19925d47b1f17cb09e372fd76560
 toolchain: Nim Compiler Version 2.2.8 [Linux: amd64]
 nimble: nimble v0.20.1 compiled at 2026-02-23 03:08:48
 target: Linux amd64
 build: nimble build -d:release -y
-deploy_pin: 34cd8bb2ba715e4969222a6fc9c0154e0e640cf8
-deploy_short: 34cd8bb
-deploy_sha256: 5ff05fdca7676313c7efe9eedfee99653a23a4a591d425bfe39b3cd58551ea83
+deploy_pin: c8778d4072d1060a5ea294dea6d148f1b7eee9b9
+deploy_short: c8778d4
+deploy_sha256: 6b249abea2d2e45b9f60fb16351b05626ccb19925d47b1f17cb09e372fd76560
 source: pin
 
 # Honest caveats
 The attested binary is the promoted pin (deploy/nimrod/MANIFEST
-sha256=5ff05fdca7676313c7efe9eedfee99653a23a4a591d425bfe39b3cd58551ea83, commit 34cd8bb), which must be
+sha256=6b249abea2d2e45b9f60fb16351b05626ccb19925d47b1f17cb09e372fd76560, commit c8778d4), which must be
 byte-identical to the live mainnet unit's /proc/<pid>/exe. Re-run
 this script with --pin after every promote; proof/check-pin.sh and
 proof/verify.sh fail if a pin is present and does not match.
