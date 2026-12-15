@@ -75,6 +75,7 @@ the code but `--network=signet` is rejected with `Unknown network: signet`.
 | `--prune=MiB` | `0` (off) | `1` = manual pruning with `pruneblockchain` only; `>= 550` = keep about that many MiB of blocks. 2-549 is rejected. |
 | `--dbcache=MiB` | built-in (about 2 GiB) | UTXO cache budget in MiB (up to 1048576; values below 4 clamp to 4 MiB, like Core's `MIN_DB_CACHE`). Omitting the flag keeps the built-in default. |
 | `--maxmempool=MB` | `300` | Mempool memory budget in megabytes. After each accepted transaction, and once after a whole package, the pool drops expired transactions and is then trimmed, lowest-feerate cluster chunk first, while Bitcoin Core's `DynamicMemoryUsage` estimate of it exceeds this; that estimate is what `getmempoolinfo` reports as `usage`. |
+| `--fallbackfee=BTC/kvB` | `0` (disabled) | Fee rate wallet spends use when fee estimation has no data (0 disables fallback, matching Core). |
 | `--par=N`, `--verify-threads=N` | `0` (auto) | Script-check threads, as Core's `-par`: 0 = auto, 1 = serial, < 0 leaves that many cores free. |
 | `--reindex` | off | Wipe the chainstate before starting and re-download from peers. |
 | `--load-snapshot=PATH` | none | Load a Core-format UTXO snapshot (assumeUTXO) before starting. |
@@ -143,8 +144,9 @@ Everything for a network lives in `<datadir>/<network>/`, mainnet included:
 ```
 <datadir>/nimrod.pid          PID file (removed on clean shutdown)
 <datadir>/<network>/.cookie   RPC cookie, mode 0600, removed on clean shutdown
-<datadir>/<network>/chainstate/   RocksDB: block index, block bodies, undo data, UTXO set, indexes
-<datadir>/<network>/blocks/   created at startup; block bodies are stored in RocksDB
+<datadir>/<network>/chainstate/   RocksDB: block index, undo data, UTXO set, indexes (plus legacy block-body fallback)
+<datadir>/<network>/chainstate/blocks/   flat blk*.dat block files (and rev*.dat undo files)
+<datadir>/<network>/blocks/   created empty at startup
 <datadir>/<network>/wallets/<name>/   one directory per wallet (wallet.db is SQLite)
 <datadir>/<network>/peers.dat, mempool.dat, fee_estimates.json   written on shutdown
 <datadir>/<network>/debug.log    log file under --daemon

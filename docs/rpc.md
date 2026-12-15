@@ -48,8 +48,8 @@ line; it returns an empty list.
 
 ## Methods
 
-146 methods are dispatched (`handleMethodUnlocked` in `src/rpc/server.nim`). 117 of them
-are listed by `help`; the other 29 work but are missing from `help` ("no" below).
+147 methods are dispatched (`handleMethodUnlocked` in `src/rpc/server.nim`). 117 of them
+are listed by `help`; the other 30 work but are missing from `help` ("no" below).
 
 ### Blockchain
 
@@ -95,6 +95,7 @@ are listed by `help`; the other 29 work but are missing from `help` ("no" below)
 | `getrpcinfo` | yes |  |
 | `help` | yes |  |
 | `logging` | yes |  |
+| `setmocktime` | no | Regtest only; hidden from `help` (matches Core). |
 | `stop` | yes |  |
 | `uptime` | yes |  |
 
@@ -248,13 +249,17 @@ are listed by `help`; the other 29 work but are missing from `help` ("no" below)
 | `scrubunspendable` | yes | nimrod extension, not in Core. |
 ## Known differences from Core
 
-- Named parameters (a JSON object as `params`) are accepted only by `createwallet`,
-  `loadwallet`, `unloadwallet`, `importdescriptors`, `listdescriptors`,
+- Named parameters (a JSON object as `params`) are accepted by 25 methods:
+  `createwallet`, `loadwallet`, `unloadwallet`, `importdescriptors`, `listdescriptors`,
   `getaddressinfo`, `getwalletinfo`, `listwallets`, `listwalletdir`, `getbalances`,
-  `getnewaddress`, `backupwallet`, `restorewallet` and `send`. Other methods return
-  error -32602 for object params. Use positional arrays.
+  `getnewaddress`, `backupwallet`, `restorewallet`, `send`, `walletprocesspsbt`,
+  `walletcreatefundedpsbt`, `getbalance`, `listunspent`, `sendtoaddress`,
+  `importprivkey`, `rescanblockchain`, `getdescriptorinfo`, `deriveaddresses`,
+  `getmemoryinfo`, and `logging`. Other methods return error -32602 for object params.
+  Use positional arrays.
 - No `-rpcauth`, no `-rpcallowip`, no `-rpcbind`: the server listens on `127.0.0.1` only.
-- 29 working methods are missing from `help` (table above).
+- 30 working methods are missing from `help` (table above; `setmocktime` is intentionally
+  hidden, matching Core).
 - `generate` is still present, though Core removed it.
 - Some wallet calls (`importprivkey`, `dumpprivkey`, `sethdseed`) are legacy-wallet calls
   that Core's descriptor-only wallets no longer offer.

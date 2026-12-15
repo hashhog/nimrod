@@ -16,22 +16,24 @@ nimble test
 Without the checkout the run stops partway with
 `FATAL: could not find test vectors 'script_tests.json'` and a non-zero exit.
 
-`nimble test` compiles `tests/test_all.nim`, which imports all 262 `tests/test_*.nim`
-files, and runs it. The compile takes about two minutes and the run about three on a
-16-core machine. The last lines report the counts and the coverage:
+`nimble test` compiles `tests/test_all.nim`, which imports all 349 `tests/test_*.nim`
+files, and runs it. The compile takes about two minutes and the run about five on a
+16-core machine (raise `ulimit -n 65536` if your shell defaults to 1024). The last lines
+report the counts and the coverage:
 
 ```
-[Summary] 6135 tests run (192.1s): 6072 OK, 2 FAILED, 61 SKIPPED
+[Summary] 6792 tests run (318.7s): 6731 OK, 0 FAILED, 61 SKIPPED
 
-[Coverage] tests/test_*.nim on disk: 262  compiled in: 262  excluded: 0
+[Coverage] tests/test_*.nim on disk: 349  compiled in: 349  excluded: 0
 ```
 
-That is the result on `master` as of the date in the README; the two failures are
-listed under [Known limitations](#known-limitations). The compiled binary is
+That is the result on `master` as of the date in the README (0 failures; skipped tests
+carry a message naming the gap they pin). Individual modules can also be run standalone
+with `nim c -r --hints:off tests/test_<name>.nim` (for example,
+`nim c -r --hints:off tests/test_address.nim`). The compiled aggregate binary is
 `tests/test_all`. Do not pass it command-line options: one test parses the process's
 arguments as nimrod flags and stops the run on an unknown one. Set unittest2's output
-level through the environment instead. To see each failed or skipped test by name
-(skipped tests carry a message naming the gap they pin):
+level through the environment instead. To see each skipped test by name:
 
 ```bash
 UNITTEST2_OUTPUT_LVL=VERBOSE ./tests/test_all 2>&1 | grep -aE '^\s+\[(FAILED|SKIPPED)' | head -70
@@ -82,7 +84,7 @@ A from-genesis mainnet sync with every script checked takes days.
 
 ## RPC
 
-`help` on a running node lists the methods; [rpc.md](rpc.md) lists all 146 dispatched
+`help` on a running node lists the methods; [rpc.md](rpc.md) lists all 147 dispatched
 methods and the known differences from Core. The quick start in the README and the
 examples in rpc.md exercise the RPC on regtest.
 
@@ -95,19 +97,14 @@ examples in rpc.md exercise the RPC on regtest.
   only with `--rpcuser`/`--rpcpassword`.
 - `--version` prints `nimrod v0.1.0` (the version in `nimrod.nimble`), not the release
   version in `CHANGELOG.md`.
-- Two tests in the suite fail: "G2 BUG-1 (P0): RPC `stop` is a no-op confession"
-  (`tests/test_w124_operator.nim`) and "G2 BUG-2: performHandshake calls
-  sendSendHeaders without version/chainwork gate" (`tests/test_w136_relay_flags.nim`).
-  Both check the source text for an old bug, and the source has since changed: the `stop`
-  RPC now shuts the node down, and `sendheaders` is now sent only to peers with protocol
-  version 70012 or later (Core also waits for the peer's chain work; nimrod does not).
 - Skipped tests in the suite name gaps against Core. The main groups: BIP-37 bloom
   filters (`filterload`, `merkleblock`) are not implemented; BIP-152 compact block relay
   is partial (no high-bandwidth announce mode, and `getblocktxn` requests are logged but
   not answered); some BIP-340 Schnorr vectors are not covered. The list command above
   shows them all. A skip records a gap when the test was written; check the code before
   relying on one.
-- Named RPC parameters work for only 14 wallet methods; 29 methods are missing from
-  `help`. See [rpc.md](rpc.md#known-differences-from-core).
+- Named RPC parameters work for 25 methods; 30 methods are missing from `help`
+  (`setmocktime` is intentionally hidden, matching Core). See
+  [rpc.md](rpc.md#known-differences-from-core).
 - No ZMQ publisher can be configured.
 - The wallet has not been audited. Do not hold real funds in it.

@@ -10,12 +10,13 @@ A Bitcoin full node written from scratch in Nim. One of the ten [hashhog](https:
 |---|---|
 | Mainnet validation | Validated mainnet from genesis to height 958,794 with assumevalid off and matched Bitcoin Core's `gettxoutsetinfo` `hash_serialized_3` there (`29692050…6e7af0`, 166,180,925 coins). How to reproduce: [docs/status.md](docs/status.md). |
 | Consensus vectors | Passes every entry of Bitcoin Core's `script_tests.json` (1,222 of 1,222; the rest are comments). See [docs/status.md](docs/status.md#cores-script-vectors). |
-| RPC | 146 JSON-RPC methods modelled on Core's, plus a read-only REST interface. Known differences in [docs/rpc.md](docs/rpc.md). |
+| Test suite | 6,792 tests across 349 modules via `nimble test`: 6,731 OK, 0 failed, 61 skipped. See [docs/status.md](docs/status.md#test-suite). |
+| RPC | 147 JSON-RPC methods modelled on Core's, plus a read-only REST interface. Known differences in [docs/rpc.md](docs/rpc.md). |
 | P2P | Headers-first sync, parallel block download, BIP-324 v2 transport, addrv2, SOCKS5/Tor/I2P outbound. Compact blocks are partial; no BIP-37 bloom filters. |
 | Wallet | HD wallet (BIP-32/44/49/84/86), descriptors, PSBT, multi-wallet, SQLite storage. Not audited. |
 | Known limitations | The config file is read but its values are not applied; no signet. See [docs/status.md](docs/status.md#known-limitations). |
 
-Last updated: 2026-10-17.
+Last updated: 2026-12-14.
 
 ## Quick start
 
@@ -97,8 +98,14 @@ nimble test
 ```
 
 The suite reads Core's test vectors from `../bitcoin-core`. `nimble test` compiles and
-runs `tests/test_all.nim`, which imports every `tests/test_*.nim` file (see
-[docs/status.md](docs/status.md#test-suite) for what it covers).
+runs `tests/test_all.nim`, which imports all 349 `tests/test_*.nim` modules (see
+[docs/status.md](docs/status.md#test-suite) for counts and timing). Any individual test
+module can also be run standalone:
+
+```bash
+nim c -r --hints:off tests/test_script_vectors.nim
+nim c -r --hints:off tests/test_address.nim
+```
 
 ```
 src/nimrod.nim      entry point, CLI flags, node startup and shutdown
